@@ -106,16 +106,23 @@
 <pre><code>POST /mhp/v1/models/{model_id}/run
 { "capability": "speech.transcribe", "input": { "audio_url": "file:///.../note.wav" } }</code></pre>
     <p>The input and output of <code>run</code> are defined per capability. The hub decides when to load and unload models to stay within the computer's memory.</p>
+    <h3>How results come back</h3>
+    <ul>
+      <li><strong>Request and response.</strong> By default <code>run</code> is plain HTTP with JSON: the client sends the input and receives the whole output.</li>
+      <li><strong>Streaming.</strong> When the output arrives in pieces (text token by token, speech audio as it is produced), the client asks with <code>"stream": true</code> and the hub answers with server-sent events (<code>Content-Type: text/event-stream</code>), one event per piece and a final <code>done</code> event.</li>
+      <li><strong>Large inputs.</strong> Client and hub are on the same computer, so audio, images and other large inputs are passed as <code>file://</code> paths the hub reads, not uploaded in the request.</li>
+      <li><strong>Live audio.</strong> Capabilities that need audio flowing both ways in real time use a WebSocket on the same port. These are added to the specification when such a capability is defined.</li>
+    </ul>
+    <h3>OpenAI-compatible text</h3>
+    <p>For <code>text.generate</code>, a hub MAY also serve an OpenAI-compatible API under <code>/openai/v1</code> (for example <code>POST /openai/v1/chat/completions</code>), authorized with the client's token, so apps written for that API work with the hub unchanged.</p>
 
-    <h2 id="errors">10. Errors</h2>
-    <p>Errors use HTTP status codes with a body <code>{"error": {"code": "...", "message": "..."}}</code>. Codes include <code>not_registered</code>, <code>not_accepted</code>, <code>revoked</code>, <code>unknown_capability</code>, <code>model_not_found</code>, <code>hash_mismatch</code> and <code>insufficient_memory</code>.</p>
+    <h2 id="formats">10. Model formats</h2>
+    <p>Models are packaged for the engine that runs them, for example MLX, GGUF, ONNX or Core ML. Because the hub loads and runs the models, the format matters only to the hub: clients ask by capability and call <code>run</code>. Each hub lists the formats it supports in its answer to <code>GET /mhp/v1/hub</code>:</p>
+<pre><code>{ "protocol": "mhp/0.1", "formats": ["mlx", "gguf", "onnx", "coreml"] }</code></pre>
+    <p>When a client names a preferred model, it SHOULD name one in a format the hub supports.</p>
 
-    <h2 id="open">11. Open questions</h2>
-    <div class="open">
-      <ol>
-        <li>Which model formats a hub must support.</li>
-      </ol>
-    </div>
+    <h2 id="errors">11. Errors</h2>
+    <p>Errors use HTTP status codes with a body <code>{"error": {"code": "...", "message": "..."}}</code>. Codes include <code>not_registered</code>, <code>not_accepted</code>, <code>revoked</code>, <code>unknown_capability</code>, <code>model_not_found</code>, <code>unsupported_format</code>, <code>hash_mismatch</code> and <code>insufficient_memory</code>.</p>
   </main>
   <footer>Model Hub Protocol, version 0.1. Licensed under Apache-2.0. <a href="https://github.com/modelhubprotocol/modelhubprotocol">Source on GitHub</a>.</footer>
 </body>
