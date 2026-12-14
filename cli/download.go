@@ -239,6 +239,7 @@ func detectFormat(dir string, files []string) string {
 			return "coreml"
 		}
 	}
+	// Safetensors weights are run by the MLX engine, the only engine here that loads them.
 	for _, f := range files {
 		if strings.HasSuffix(f, ".safetensors") {
 			return "mlx"

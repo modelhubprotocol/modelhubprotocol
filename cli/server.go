@@ -90,7 +90,6 @@ func localOnly(h http.Handler) http.Handler {
 	})
 }
 
-
 // auth checks the bearer token; accepted requires the user to have accepted the client.
 func (s *Server) auth(accepted bool, next func(http.ResponseWriter, *http.Request, *Client)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {

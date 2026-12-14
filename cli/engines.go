@@ -161,6 +161,9 @@ func (e *ggufEngine) Run(m *Model, dir, capability string, input map[string]any)
 
 // StopAll stops engine processes when the hub exits.
 func StopAll() {
+	if e, ok := engines["mlx"].(*mlxEngine); ok {
+		e.stop()
+	}
 	if e, ok := engines["gguf"].(*ggufEngine); ok {
 		e.mu.Lock()
 		for _, s := range e.servers {
