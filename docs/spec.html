@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Specification | Model Hub Protocol</title>
+  <meta name="description" content="Model Hub Protocol specification, draft 0.1.">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <a class="brand" href="./">Model Hub Protocol</a>
+    <nav><a href="./">Overview</a><a href="spec.html" aria-current="page">Specification</a><a href="https://github.com/modelhubprotocol/modelhubprotocol">GitHub</a></nav>
+  </header>
+  <main>
+    <span class="status">Draft 0.1, not yet stable</span>
+    <h1>Specification</h1>
+    <p class="lede">How an app (a client) and a hub on the same computer agree on a model: registration, asking for a model, testing whether a model fits, downloading it, and using it.</p>
+    <p>The key words MUST, SHOULD and MAY are used as in RFC 2119. Parts marked <em>Proposed</em> are first choices made to write this draft and are open to change; questions still to decide are listed at the end.</p>
+
+    <h2 id="roles">1. Roles</h2>
+    <table>
+      <tr><th>Hub</th><td>A program on the user's computer that keeps the models, downloads them, loads them and serves them. One hub per user account.</td></tr>
+      <tr><th>Client</th><td>An app or an agent that needs a model.</td></tr>
+      <tr><th>User</th><td>The person who owns the computer. The user approves which clients may use the hub.</td></tr>
+    </table>
+
+    <h2 id="transport">2. Transport <em>(Proposed)</em></h2>
+    <p>The hub listens on the loopback interface only and speaks JSON over HTTP. Every path starts with <code>/mhp/v1</code>. Requests and responses use <code>Content-Type: application/json</code>. A hub MUST NOT accept connections from other computers.</p>
+
+    <h2 id="discovery">3. Finding the hub <em>(Proposed)</em></h2>
+    <p>A running hub writes a discovery file to <code>~/.modelhub/hub.json</code>:</p>
+<pre><code>{
+  "protocol": "mhp/0.1",
+  "url": "http://127.0.0.1:11500/mhp/v1",
+  "hub": { "name": "Example Hub", "version": "1.2.0" }
+}</code></pre>
+    <p>A client reads the file and calls <code>GET /mhp/v1/hub</code> to confirm the hub is running. If the file is missing or the hub does not answer, the client SHOULD tell the user the hub is not running and ask them to start it, rather than fall back silently.</p>
+
+    <h2 id="registration">4. Registration</h2>
+    <p>A client registers once. The user accepts or rejects it in the hub.</p>
+<pre><code>POST /mhp/v1/clients
+{
+  "id": "com.example.notes",
+  "name": "Example Notes",
+  "reason": "Transcribes your voice notes on this computer."
+}</code></pre>
+    <p>Response: <code>202</code> with <code>{"status": "pending", "token": "..."}</code>. The client polls <code>GET /mhp/v1/clients/me</code> with <code>Authorization: Bearer &lt;token&gt;</code> until the status is <code>accepted</code> or <code>rejected</code>. Every other request carries the token. A hub MUST NOT serve a client the user has not accepted, and MUST let the user revoke a client at any time.</p>
+
+    <h2 id="capabilities">5. Capabilities</h2>
+    <p>A capability names what a model does, independent of which model does it. Clients ask by capability so the hub can offer a model it already has.</p>
+    <table>
+      <tr><th>Capability</th><th>What the model does</th></tr>
+      <tr><td><code>text.generate</code></td><td>Writes text from a prompt.</td></tr>
+      <tr><td><code>text.embed</code></td><td>Turns text into vectors.</td></tr>
+      <tr><td><code>speech.transcribe</code></td><td>Turns speech into text.</td></tr>
+      <tr><td><code>speech.diarize</code></td><td>Tells who speaks when.</td></tr>
+      <tr><td><code>speech.synthesize</code></td><td>Turns text into speech.</td></tr>
+      <tr><td><code>speech.clone</code></td><td>Speaks in a voice given a sample of it.</td></tr>
+      <tr><td><code>vision.describe</code></td><td>Answers about an image.</td></tr>
+      <tr><td><code>vision.ground</code></td><td>Finds where on a screen or image something is.</td></tr>
+    </table>
+    <p>A capability request MAY add constraints: <code>languages</code>, <code>max_memory_mb</code>, <code>min_context_tokens</code>, and <code>formats</code> (for example <code>"mlx"</code>, <code>"gguf"</code>, <code>"onnx"</code>, <code>"coreml"</code>).</p>
+
+    <h2 id="request">6. Asking for a model</h2>
+<pre><code>POST /mhp/v1/models/resolve
+{
+  "capability": "speech.transcribe",
+  "preferred": { "source": "huggingface", "repo": "org/model-name", "revision": "main" },
+  "constraints": { "languages": ["en", "es"], "max_memory_mb": 4000 }
+}</code></pre>
+    <p>The hub answers with one of:</p>
+    <table>
+      <tr><th><code>"status"</code></th><th>Meaning</th><th>What the client does next</th></tr>
+      <tr><td><code>available</code></td><td>The preferred model is on the computer.</td><td>Use it (section 9).</td></tr>
+      <tr><td><code>candidates</code></td><td>The preferred model is not there, but models with the same capability are. The response lists them.</td><td>Test a candidate (section 7), or download (section 8).</td></tr>
+      <tr><td><code>missing</code></td><td>No model with that capability is on the computer.</td><td>Download (section 8).</td></tr>
+    </table>
+
+    <h2 id="tests">7. Testing whether a model fits</h2>
+    <p>Models with the same capability are not always interchangeable. A client that wants to accept an existing model sends a test suite; the hub runs it on the candidate and reports the results. The client decides whether the model fits.</p>
+<pre><code>POST /mhp/v1/models/{model_id}/test
+{
+  "suite": {
+    "name": "notes-transcription-v1",
+    "cases": [
+      { "input": { "audio_url": "file:///.../sample1.wav" },
+        "expect": { "type": "text_similarity", "reference": "Buy milk and call Ana.", "min_score": 0.9 } }
+    ],
+    "pass_ratio": 0.9
+  }
+}</code></pre>
+    <p>The response lists each case's score, whether it passed, and the time it took. A client MAY skip testing and go straight to downloading the model it prefers. The hub SHOULD remember results per client, suite and model so the same test is not run twice.</p>
+
+    <h2 id="download">8. Downloading</h2>
+<pre><code>POST /mhp/v1/models/download
+{ "source": "huggingface", "repo": "org/model-name", "revision": "main",
+  "files_sha256": { "model.safetensors": "..." } }</code></pre>
+    <p>The hub downloads into its own store and reports progress at <code>GET /mhp/v1/downloads/{id}</code>. The hub MUST check the hashes the client gives, and SHOULD refuse file types that can run code when loaded (for example pickle files) unless the user allows them. A model is downloaded once, whichever client asked for it.</p>
+
+    <h2 id="use">9. Loading and using a model</h2>
+    <p>The hub loads models and serves them, so clients do not ship code to load them.</p>
+<pre><code>POST /mhp/v1/models/{model_id}/run
+{ "capability": "speech.transcribe", "input": { "audio_url": "file:///.../note.wav" } }</code></pre>
+    <p>The input and output of <code>run</code> are defined per capability. The hub decides when to load and unload models to stay within the computer's memory.</p>
+
+    <h2 id="errors">10. Errors</h2>
+    <p>Errors use HTTP status codes with a body <code>{"error": {"code": "...", "message": "..."}}</code>. Codes include <code>not_registered</code>, <code>not_accepted</code>, <code>revoked</code>, <code>unknown_capability</code>, <code>model_not_found</code>, <code>hash_mismatch</code> and <code>insufficient_memory</code>.</p>
+
+    <h2 id="open">11. Open questions</h2>
+    <div class="open">
+      <ol>
+        <li>Transport: JSON over local HTTP as above, MCP, or both.</li>
+        <li>Where clients find the hub: the discovery file and port above are first choices.</li>
+        <li>The list of capabilities, and the input and output of <code>run</code> for each.</li>
+        <li>The test suite format and its scoring types.</li>
+        <li>Which model formats a hub must support.</li>
+      </ol>
+    </div>
+  </main>
+  <footer>Model Hub Protocol, draft 0.1. Licensed under Apache-2.0. <a href="https://github.com/modelhubprotocol/modelhubprotocol">Source on GitHub</a>.</footer>
+</body>
+</html>

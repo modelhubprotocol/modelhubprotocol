@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Model Hub Protocol</title>
+  <meta name="description" content="An open protocol for apps to share local AI models through one hub on the user's computer, instead of each app downloading and running its own copy.">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <a class="brand" href="./">Model Hub Protocol</a>
+    <nav><a href="./" aria-current="page">Overview</a><a href="spec.html">Specification</a><a href="https://github.com/modelhubprotocol/modelhubprotocol">GitHub</a></nav>
+  </header>
+  <main>
+    <span class="status">Draft 0.1, not yet stable</span>
+    <h1>One copy of each model, shared by every app.</h1>
+    <p class="lede">The Model Hub Protocol is an open protocol for apps that run AI models on the user's own computer. Instead of every app downloading and loading its own copy of a model, apps ask a hub on the computer for what they need.</p>
+
+    <h2>The problem</h2>
+    <p>Apps that run models locally each ship their own: a speech app downloads its transcription models, a vision app downloads a vision model, a writing app downloads a text model. The same model can end up on disk several times, and every app carries its own code to load and run it. A user who already has a model they trust cannot tell an app to use it.</p>
+
+    <h2>How it works</h2>
+    <ol>
+      <li><strong>An app registers with the hub</strong>, and the user accepts it.</li>
+      <li><strong>The app asks for a model</strong> by name, or by the capability it needs.</li>
+      <li><strong>If the hub has that model</strong>, it is ready to use.</li>
+      <li><strong>If the hub has a similar model</strong>, the app can test it against its own needs. If it passes, the app uses it.</li>
+      <li><strong>Otherwise the hub downloads the model</strong> the app asked for. An app may also skip the tests and ask for the download directly.</li>
+      <li><strong>The hub loads and runs the model</strong> and gives the app an interface to it, so the app does not ship code to load models.</li>
+    </ol>
+
+    <h2>What is in this project</h2>
+    <ul>
+      <li><a href="spec.html">The specification</a>.</li>
+      <li>A command-line hub that implements it, with tests for the specification, for anyone to use (coming).</li>
+    </ul>
+    <p>Licensed under Apache-2.0.</p>
+  </main>
+  <footer>Model Hub Protocol. Draft. <a href="https://github.com/modelhubprotocol/modelhubprotocol">Source on GitHub</a>.</footer>
+</body>
+</html>
