@@ -115,7 +115,7 @@
     <h3>How results come back</h3>
     <ul>
       <li><strong>Request and response.</strong> By default <code>run</code> is plain HTTP with JSON: the client sends the input and receives the whole output.</li>
-      <li><strong>Streaming.</strong> When the output arrives in pieces (text token by token, speech audio as it is produced), the client asks with <code>"stream": true</code> and the hub answers with server-sent events (<code>Content-Type: text/event-stream</code>), one event per piece and a final <code>done</code> event.</li>
+      <li><strong>Streaming.</strong> When the output arrives in pieces (text token by token, speech audio as it is produced), the client asks with <code>"stream": true</code> and the hub answers with server-sent events (<code>Content-Type: text/event-stream</code>): one <code>piece</code> event per piece (for text, <code>{"text": "..."}</code>), then one <code>done</code> event with the whole output (<code>{"output": {...}}</code>), or one <code>error</code> event. A model whose engine cannot stream sends a single <code>done</code> event.</li>
       <li><strong>Large inputs.</strong> Client and hub are on the same computer, so audio, images and other large inputs are passed as <code>file://</code> paths the hub reads, not uploaded in the request.</li>
       <li><strong>Live audio.</strong> Capabilities that need audio flowing both ways in real time use a WebSocket on the same port. These are added to the specification when such a capability is defined.</li>
     </ul>

@@ -245,9 +245,14 @@ func (s *Server) run(w http.ResponseWriter, r *http.Request, c *Client) {
 	var in struct {
 		Capability string         `json:"capability"`
 		Input      map[string]any `json:"input"`
+		Stream     bool           `json:"stream"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeErr(w, &APIError{400, "bad_request", err.Error()})
+		return
+	}
+	if in.Stream {
+		s.runStream(w, r.PathValue("id"), in.Capability, in.Input)
 		return
 	}
 	out, apiErr := s.runModel(r.PathValue("id"), in.Capability, in.Input)
@@ -256,6 +261,48 @@ func (s *Server) run(w http.ResponseWriter, r *http.Request, c *Client) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"output": out})
+}
+
+// runStream answers with server-sent events: one "piece" event per piece of
+// output, then one "done" event with the whole output, or one "error" event.
+// Engines that cannot stream send a single "done" event.
+func (s *Server) runStream(w http.ResponseWriter, id, capability string, input map[string]any) {
+	m, err := s.store.Model(id)
+	if err != nil {
+		writeErr(w, &APIError{404, "model_not_found", id})
+		return
+	}
+	if !contains(m.Capabilities, capability) {
+		writeErr(w, &APIError{400, "unknown_capability", "model " + id + " does not declare " + capability})
+		return
+	}
+	e, ok := engines[m.Format]
+	if !ok || e.Available() != nil {
+		writeErr(w, &APIError{400, "unsupported_format", m.Format})
+		return
+	}
+	flusher, _ := w.(http.Flusher)
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.WriteHeader(200)
+	send := func(event string, v any) {
+		b, _ := json.Marshal(v)
+		_, _ = w.Write([]byte("event: " + event + "\ndata: " + string(b) + "\n\n"))
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}
+	var out map[string]any
+	if st, ok := e.(Streamer); ok {
+		out, err = st.RunStream(m, s.store.ModelDir(id), capability, input, func(p map[string]any) { send("piece", p) })
+	} else {
+		out, err = e.Run(m, s.store.ModelDir(id), capability, input)
+	}
+	if err != nil {
+		send("error", map[string]any{"error": map[string]string{"code": "run_failed", "message": err.Error()}})
+		return
+	}
+	send("done", map[string]any{"output": out})
 }
 
 // Suite is a client's fit test.

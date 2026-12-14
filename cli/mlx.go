@@ -93,33 +93,48 @@ func (e *mlxEngine) worker(m *Model, dir string) (*mlxWorker, error) {
 }
 
 func (e *mlxEngine) Run(m *Model, dir, capability string, input map[string]any) (map[string]any, error) {
+	return e.RunStream(m, dir, capability, input, nil)
+}
+
+// RunStream sends the request; the worker answers with zero or more
+// {"piece": {...}} lines (only when streaming) and one final output or error line.
+func (e *mlxEngine) RunStream(m *Model, dir, capability string, input map[string]any, piece func(map[string]any)) (map[string]any, error) {
 	w, err := e.worker(m, dir)
 	if err != nil {
 		return nil, err
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	req, _ := json.Marshal(map[string]any{"capability": capability, "input": input})
+	req, _ := json.Marshal(map[string]any{"capability": capability, "input": input, "stream": piece != nil})
 	if _, err := w.in.Write(append(req, '\n')); err != nil {
 		w.dead = true
 		return nil, err
 	}
-	line, err := w.out.ReadBytes('\n')
-	if err != nil {
-		w.dead = true
-		return nil, err
+	for {
+		line, err := w.out.ReadBytes('\n')
+		if err != nil {
+			w.dead = true
+			return nil, err
+		}
+		var resp struct {
+			Piece  map[string]any `json:"piece"`
+			Output map[string]any `json:"output"`
+			Error  string         `json:"error"`
+		}
+		if err := json.Unmarshal(line, &resp); err != nil {
+			return nil, err
+		}
+		switch {
+		case resp.Error != "":
+			return nil, fmt.Errorf("%s", resp.Error)
+		case resp.Piece != nil:
+			if piece != nil {
+				piece(resp.Piece)
+			}
+		default:
+			return resp.Output, nil
+		}
 	}
-	var resp struct {
-		Output map[string]any `json:"output"`
-		Error  string         `json:"error"`
-	}
-	if err := json.Unmarshal(line, &resp); err != nil {
-		return nil, err
-	}
-	if resp.Error != "" {
-		return nil, fmt.Errorf("%s", resp.Error)
-	}
-	return resp.Output, nil
 }
 
 func (e *mlxEngine) stop() {

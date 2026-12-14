@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -21,6 +22,11 @@ type Engine interface {
 	Available() error
 	// Run executes one capability on a model with a JSON input and returns a JSON output.
 	Run(m *Model, dir, capability string, input map[string]any) (map[string]any, error)
+}
+
+// Streamer is an engine that can send its output in pieces as it is produced.
+type Streamer interface {
+	RunStream(m *Model, dir, capability string, input map[string]any, piece func(map[string]any)) (map[string]any, error)
 }
 
 var engines = map[string]Engine{}
@@ -157,6 +163,54 @@ func (e *ggufEngine) Run(m *Model, dir, capability string, input map[string]any)
 		return nil, fmt.Errorf("no output from llama-server")
 	}
 	return map[string]any{"text": out.Choices[0].Message.Content}, nil
+}
+
+// RunStream streams text.generate from llama-server's OpenAI-compatible endpoint.
+func (e *ggufEngine) RunStream(m *Model, dir, capability string, input map[string]any, piece func(map[string]any)) (map[string]any, error) {
+	if capability != "text.generate" {
+		return nil, fmt.Errorf("gguf engine does not run %s", capability)
+	}
+	s, err := e.server(m, dir)
+	if err != nil {
+		return nil, err
+	}
+	prompt, _ := input["prompt"].(string)
+	maxTokens := 128
+	if v, ok := input["max_tokens"].(float64); ok && v > 0 {
+		maxTokens = int(v)
+	}
+	body, _ := json.Marshal(map[string]any{
+		"messages":    []map[string]string{{"role": "user", "content": prompt}},
+		"max_tokens":  maxTokens,
+		"temperature": 0,
+		"stream":      true,
+	})
+	resp, err := http.Post(fmt.Sprintf("http://127.0.0.1:%d/v1/chat/completions", s.port), "application/json", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	var all strings.Builder
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 1<<20), 1<<20)
+	for sc.Scan() {
+		line := sc.Text()
+		if !strings.HasPrefix(line, "data: ") || line == "data: [DONE]" {
+			continue
+		}
+		var chunk struct {
+			Choices []struct {
+				Delta struct {
+					Content string `json:"content"`
+				} `json:"delta"`
+			} `json:"choices"`
+		}
+		if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &chunk) == nil && len(chunk.Choices) > 0 && chunk.Choices[0].Delta.Content != "" {
+			all.WriteString(chunk.Choices[0].Delta.Content)
+			piece(map[string]any{"text": chunk.Choices[0].Delta.Content})
+		}
+	}
+	return map[string]any{"text": all.String()}, sc.Err()
 }
 
 // StopAll stops engine processes when the hub exits.

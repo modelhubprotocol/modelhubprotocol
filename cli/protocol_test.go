@@ -9,8 +9,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -241,5 +243,48 @@ func TestCoreMLBundleWeightsAreNotCodeFiles(t *testing.T) {
 	}
 	if !isCodeFile("pytorch_model.bin") || !isCodeFile("model.ckpt") {
 		t.Fatal("pickle files outside Core ML bundles must be refused")
+	}
+}
+
+// fakeStreamer is a test engine that streams two pieces.
+type fakeStreamer struct{}
+
+func (fakeStreamer) Format() string   { return "fake" }
+func (fakeStreamer) Available() error { return nil }
+func (fakeStreamer) Run(m *Model, dir, c string, in map[string]any) (map[string]any, error) {
+	return map[string]any{"text": "Hello world"}, nil
+}
+func (fakeStreamer) RunStream(m *Model, dir, c string, in map[string]any, piece func(map[string]any)) (map[string]any, error) {
+	piece(map[string]any{"text": "Hello"})
+	piece(map[string]any{"text": " world"})
+	return map[string]any{"text": "Hello world"}, nil
+}
+
+func TestRunStreamsServerSentEvents(t *testing.T) {
+	registerEngine(fakeStreamer{})
+	t.Cleanup(func() { delete(engines, "fake") })
+	h, store := setup(t, nil)
+	tok := accepted(t, h, store)
+	m := &Model{ID: "org--fake@main", Repo: "org/fake", Revision: "main", Format: "fake", Capabilities: []string{"text.generate"}}
+	_ = os.MkdirAll(store.ModelDir(m.ID), 0o700)
+	if err := store.SaveModel(m); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(map[string]any{"capability": "text.generate", "input": map[string]any{"prompt": "hi"}, "stream": true})
+	req, _ := http.NewRequest("POST", h.url+"/mhp/v1/models/"+m.ID+"/run", bytes.NewReader(b))
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if ct := resp.Header.Get("Content-Type"); ct != "text/event-stream" {
+		t.Fatalf("content type %q", ct)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	got := string(raw)
+	want := "event: piece\ndata: {\"text\":\"Hello\"}\n\nevent: piece\ndata: {\"text\":\" world\"}\n\nevent: done\ndata: {\"output\":{\"text\":\"Hello world\"}}\n\n"
+	if got != want {
+		t.Fatalf("events:\n%q\nwant:\n%q", got, want)
 	}
 }

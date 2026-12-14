@@ -20,7 +20,7 @@ def main():
         model, processor = load(model_dir)
         config = load_config(model_dir)
     else:
-        from mlx_lm import load, generate
+        from mlx_lm import load, generate, stream_generate
 
         model, tokenizer = load(model_dir)
 
@@ -31,6 +31,8 @@ def main():
             cap, inp = req["capability"], req.get("input") or {}
             if kind == "vlm":
                 out = run_vlm(model, processor, config, generate, apply_chat_template, cap, inp)
+            elif req.get("stream") and cap == "text.generate":
+                out = stream_lm(model, tokenizer, stream_generate, inp)
             else:
                 out = run_lm(model, tokenizer, generate, cap, inp)
             print(json.dumps({"output": out}), flush=True)
@@ -45,6 +47,17 @@ def run_lm(model, tokenizer, generate, cap, inp):
     prompt = tokenizer.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
     text = generate(model, tokenizer, prompt=prompt, max_tokens=int(inp.get("max_tokens", 128)), verbose=False)
     return {"text": text}
+
+
+def stream_lm(model, tokenizer, stream_generate, inp):
+    messages = [{"role": "user", "content": inp.get("prompt", "")}]
+    prompt = tokenizer.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
+    parts = []
+    for r in stream_generate(model, tokenizer, prompt, max_tokens=int(inp.get("max_tokens", 128))):
+        if r.text:
+            parts.append(r.text)
+            print(json.dumps({"piece": {"text": r.text}}), flush=True)
+    return {"text": "".join(parts)}
 
 
 GROUND_PROMPT = (
