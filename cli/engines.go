@@ -164,6 +164,9 @@ func StopAll() {
 	if e, ok := engines["mlx"].(*mlxEngine); ok {
 		e.stop()
 	}
+	if e, ok := engines["coreml"].(*coremlEngine); ok {
+		e.stop()
+	}
 	if e, ok := engines["gguf"].(*ggufEngine); ok {
 		e.mu.Lock()
 		for _, s := range e.servers {

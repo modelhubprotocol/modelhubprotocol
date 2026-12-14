@@ -234,3 +234,12 @@ func TestScoring(t *testing.T) {
 		t.Fatal("point outside the box must fail")
 	}
 }
+
+func TestCoreMLBundleWeightsAreNotCodeFiles(t *testing.T) {
+	if isCodeFile("Encoder.mlmodelc/weights/weight.bin") || isCodeFile("Model.mlpackage/Data/weights/weight.bin") {
+		t.Fatal("weights inside Core ML bundles must be allowed")
+	}
+	if !isCodeFile("pytorch_model.bin") || !isCodeFile("model.ckpt") {
+		t.Fatal("pickle files outside Core ML bundles must be refused")
+	}
+}

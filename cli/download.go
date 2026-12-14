@@ -39,6 +39,15 @@ type Download struct {
 // File types that can run code when loaded (pickle based); refused unless allowed.
 var codeRunningExt = map[string]bool{".bin": true, ".pt": true, ".pth": true, ".pkl": true, ".pickle": true, ".ckpt": true}
 
+// isCodeFile reports pickle-style files that can run code when loaded. A .bin
+// inside a Core ML bundle (.mlmodelc, .mlpackage) holds plain weights and is allowed.
+func isCodeFile(f string) bool {
+	if !codeRunningExt[strings.ToLower(filepath.Ext(f))] {
+		return false
+	}
+	return !(strings.Contains(f, ".mlmodelc/") || strings.Contains(f, ".mlpackage/"))
+}
+
 type Downloader struct {
 	store *Store
 	hf    string // Hugging Face base URL; MHP_HF_ENDPOINT overrides it for tests
@@ -92,7 +101,7 @@ func (d *Downloader) Start(r DownloadRequest) (*Download, *APIError) {
 		}
 	}
 	for _, f := range files {
-		if codeRunningExt[strings.ToLower(filepath.Ext(f))] && !r.AllowCode {
+		if isCodeFile(f) && !r.AllowCode {
 			return nil, &APIError{400, "code_file_refused", f + " can run code when loaded; resend with allow_code_files after the user allows it"}
 		}
 		if strings.Contains(f, "..") || strings.HasPrefix(f, "/") {

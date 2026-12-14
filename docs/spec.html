@@ -101,8 +101,11 @@
     <h2 id="download">8. Downloading</h2>
 <pre><code>POST /mhp/v1/models/download
 { "source": "huggingface", "repo": "org/model-name", "revision": "main",
+  "capabilities": ["speech.transcribe"],
+  "files": ["model.safetensors", "config.json"],
   "files_sha256": { "model.safetensors": "..." } }</code></pre>
-    <p>The hub downloads into its own store and reports progress at <code>GET /mhp/v1/downloads/{id}</code>. The hub MUST check the hashes the client gives, and SHOULD refuse file types that can run code when loaded (for example pickle files) unless the user allows them. A model is downloaded once, whichever client asked for it.</p>
+    <p><code>capabilities</code> is required: it tells the hub what the model is for, so it can offer it to other clients that ask for the same capability. <code>files</code> is optional; without it the hub downloads every file in the repository. <code>bytes_total</code> in the progress report counts only files whose size is known in advance, so <code>bytes_done</code> can end slightly above it.</p>
+    <p>The hub downloads into its own store and reports progress at <code>GET /mhp/v1/downloads/{id}</code>. The hub MUST check the hashes the client gives, and SHOULD refuse file types that can run code when loaded (for example pickle files such as <code>.bin</code>, <code>.pt</code> or <code>.ckpt</code>) unless the user allows them. Weight files inside Core ML bundles (<code>.mlmodelc</code>, <code>.mlpackage</code>) are plain data and are not refused. A model is downloaded once, whichever client asked for it.</p>
 
     <h2 id="use">9. Loading and using a model</h2>
     <p>The hub loads models and serves them, so clients do not ship code to load them.</p>
