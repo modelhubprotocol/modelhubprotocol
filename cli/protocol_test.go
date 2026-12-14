@@ -1,0 +1,236 @@
+package main
+
+// Specification tests: the protocol flow, against an in-process hub and a fake
+// Hugging Face source, so they run without the internet or a model runtime.
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+type fakeHF struct{ files map[string][]byte } // "repo/file" -> content
+
+func (f *fakeHF) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	p := r.URL.Path
+	if strings.HasPrefix(p, "/api/models/") {
+		repo := strings.SplitN(strings.TrimPrefix(p, "/api/models/"), "/revision/", 2)[0]
+		var sib []map[string]string
+		for k := range f.files {
+			if strings.HasPrefix(k, repo+"/") {
+				sib = append(sib, map[string]string{"rfilename": strings.TrimPrefix(k, repo+"/")})
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"siblings": sib})
+		return
+	}
+	// /{repo}/resolve/{rev}/{file}
+	parts := strings.SplitN(strings.TrimPrefix(p, "/"), "/resolve/", 2)
+	if len(parts) == 2 {
+		rest := strings.SplitN(parts[1], "/", 2)
+		if b, ok := f.files[parts[0]+"/"+rest[1]]; ok {
+			_, _ = w.Write(b)
+			return
+		}
+	}
+	http.NotFound(w, r)
+}
+
+type hubT struct {
+	t   *testing.T
+	url string
+}
+
+func (h hubT) do(method, path, tok string, body any) (int, map[string]any) {
+	h.t.Helper()
+	var rd *bytes.Reader
+	if body != nil {
+		b, _ := json.Marshal(body)
+		rd = bytes.NewReader(b)
+	} else {
+		rd = bytes.NewReader(nil)
+	}
+	req, _ := http.NewRequest(method, h.url+path, rd)
+	req.Header.Set("Content-Type", "application/json")
+	if tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var out map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	return resp.StatusCode, out
+}
+
+func errCode(m map[string]any) string {
+	e, _ := m["error"].(map[string]any)
+	s, _ := e["code"].(string)
+	return s
+}
+
+func setup(t *testing.T, files map[string][]byte) (hubT, *Store) {
+	t.Helper()
+	hf := httptest.NewServer(&fakeHF{files: files})
+	t.Cleanup(hf.Close)
+	t.Setenv("MHP_HF_ENDPOINT", hf.URL)
+	t.Setenv("MHP_HOME", t.TempDir())
+	store, err := NewStore(Home())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(store, "")
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	return hubT{t, ts.URL}, store
+}
+
+func sum(b []byte) string { s := sha256.Sum256(b); return hex.EncodeToString(s[:]) }
+
+func waitDownload(h hubT, tok, id string) map[string]any {
+	for i := 0; i < 100; i++ {
+		_, d := h.do("GET", "/mhp/v1/downloads/"+id, tok, nil)
+		if d["status"] != "running" {
+			return d
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	h.t.Fatal("download did not finish")
+	return nil
+}
+
+func TestHubInfo(t *testing.T) {
+	h, _ := setup(t, nil)
+	code, out := h.do("GET", "/mhp/v1/hub", "", nil)
+	if code != 200 || out["protocol"] != "mhp/0.1" {
+		t.Fatalf("GET /hub: %d %v", code, out)
+	}
+	if _, ok := out["formats"].([]any); !ok {
+		t.Fatalf("hub must list formats: %v", out)
+	}
+}
+
+func TestRegistrationNeedsUserAcceptance(t *testing.T) {
+	h, store := setup(t, nil)
+	code, out := h.do("POST", "/mhp/v1/clients", "", map[string]string{"id": "com.example.notes", "name": "Example Notes", "reason": "Transcribes notes."})
+	if code != 202 || out["status"] != "pending" {
+		t.Fatalf("register: %d %v", code, out)
+	}
+	tok := out["token"].(string)
+	if code, out = h.do("POST", "/mhp/v1/models/resolve", tok, map[string]string{"capability": "text.generate"}); code != 403 || errCode(out) != "not_accepted" {
+		t.Fatalf("pending client must be refused: %d %v", code, out)
+	}
+	if code, out = h.do("POST", "/mhp/v1/models/resolve", "nonsense", map[string]string{"capability": "text.generate"}); code != 401 || errCode(out) != "not_registered" {
+		t.Fatalf("unknown token must be refused: %d %v", code, out)
+	}
+	_ = store.SetStatus("com.example.notes", "accepted")
+	if _, out = h.do("GET", "/mhp/v1/clients/me", tok, nil); out["status"] != "accepted" {
+		t.Fatalf("me after accept: %v", out)
+	}
+	if code, _ = h.do("POST", "/mhp/v1/models/resolve", tok, map[string]string{"capability": "text.generate"}); code != 200 {
+		t.Fatalf("accepted client must be served: %d", code)
+	}
+	_ = store.SetStatus("com.example.notes", "revoked")
+	if code, out = h.do("POST", "/mhp/v1/models/resolve", tok, map[string]string{"capability": "text.generate"}); code != 403 || errCode(out) != "revoked" {
+		t.Fatalf("revoked client must be refused: %d %v", code, out)
+	}
+}
+
+func accepted(t *testing.T, h hubT, store *Store) string {
+	_, out := h.do("POST", "/mhp/v1/clients", "", map[string]string{"id": "com.example.app", "name": "Example"})
+	_ = store.SetStatus("com.example.app", "accepted")
+	return out["token"].(string)
+}
+
+func TestResolveDownloadAndCandidates(t *testing.T) {
+	gguf := []byte("GGUF fake weights")
+	h, store := setup(t, map[string][]byte{"org/tiny-gguf/model.gguf": gguf})
+	tok := accepted(t, h, store)
+
+	if _, out := h.do("POST", "/mhp/v1/models/resolve", tok, map[string]any{"capability": "text.generate"}); out["status"] != "missing" {
+		t.Fatalf("empty store must answer missing: %v", out)
+	}
+	if code, out := h.do("POST", "/mhp/v1/models/resolve", tok, map[string]any{"capability": "teleport"}); code != 400 || errCode(out) != "unknown_capability" {
+		t.Fatalf("unknown capability: %d %v", code, out)
+	}
+	code, job := h.do("POST", "/mhp/v1/models/download", tok, map[string]any{
+		"source": "huggingface", "repo": "org/tiny-gguf", "revision": "main",
+		"capabilities": []string{"text.generate"}, "files_sha256": map[string]string{"model.gguf": sum(gguf)},
+	})
+	if code != 202 {
+		t.Fatalf("download: %d %v", code, job)
+	}
+	d := waitDownload(h, tok, job["id"].(string))
+	if d["status"] != "done" {
+		t.Fatalf("download result: %v", d)
+	}
+	pref := map[string]any{"source": "huggingface", "repo": "org/tiny-gguf", "revision": "main"}
+	if _, out := h.do("POST", "/mhp/v1/models/resolve", tok, map[string]any{"capability": "text.generate", "preferred": pref}); out["status"] != "available" {
+		t.Fatalf("downloaded model must be available: %v", out)
+	}
+	other := map[string]any{"source": "huggingface", "repo": "org/other-model", "revision": "main"}
+	_, out := h.do("POST", "/mhp/v1/models/resolve", tok, map[string]any{"capability": "text.generate", "preferred": other})
+	if SupportedFormats() != nil && contains(SupportedFormats(), "gguf") {
+		if out["status"] != "candidates" {
+			t.Fatalf("another model with the capability must be offered: %v", out)
+		}
+	} else if out["status"] != "missing" {
+		t.Fatalf("without a gguf runtime the model is not a candidate: %v", out)
+	}
+}
+
+func TestDownloadHashMismatch(t *testing.T) {
+	h, store := setup(t, map[string][]byte{"org/m/model.gguf": []byte("weights")})
+	tok := accepted(t, h, store)
+	_, job := h.do("POST", "/mhp/v1/models/download", tok, map[string]any{
+		"source": "huggingface", "repo": "org/m", "capabilities": []string{"text.generate"},
+		"files_sha256": map[string]string{"model.gguf": strings.Repeat("0", 64)},
+	})
+	d := waitDownload(h, tok, job["id"].(string))
+	if d["status"] != "failed" || !strings.Contains(fmt.Sprint(d["error"]), "hash_mismatch") {
+		t.Fatalf("a wrong hash must fail the download: %v", d)
+	}
+	if ms, _ := store.Models(); len(ms) != 0 {
+		t.Fatalf("a failed download must leave nothing in the store: %v", ms)
+	}
+}
+
+func TestDownloadRefusesCodeFiles(t *testing.T) {
+	h, store := setup(t, map[string][]byte{"org/pickle/pytorch_model.bin": []byte("pickle")})
+	tok := accepted(t, h, store)
+	code, out := h.do("POST", "/mhp/v1/models/download", tok, map[string]any{"source": "huggingface", "repo": "org/pickle", "capabilities": []string{"text.generate"}})
+	if code != 400 || errCode(out) != "code_file_refused" {
+		t.Fatalf("pickle files must be refused: %d %v", code, out)
+	}
+}
+
+func TestRunUnknownModel(t *testing.T) {
+	h, store := setup(t, nil)
+	tok := accepted(t, h, store)
+	code, out := h.do("POST", "/mhp/v1/models/nope@main/run", tok, map[string]any{"capability": "text.generate", "input": map[string]any{"prompt": "hi"}})
+	if code != 404 || errCode(out) != "model_not_found" {
+		t.Fatalf("run on a missing model: %d %v", code, out)
+	}
+}
+
+func TestScoring(t *testing.T) {
+	if sc, ok := score(Expect{Type: "text_similarity", Reference: "Buy milk and call Ana.", MinScore: 0.9}, map[string]any{"text": "buy milk and call ana"}); !ok || sc < 0.99 {
+		t.Fatalf("text_similarity: %v %v", sc, ok)
+	}
+	box := map[string]float64{"x": 812, "y": 540, "width": 96, "height": 32}
+	if _, ok := score(Expect{Type: "point_in_box", Box: box}, map[string]any{"x": 850.0, "y": 555.0}); !ok {
+		t.Fatal("point inside the box must pass")
+	}
+	if _, ok := score(Expect{Type: "point_in_box", Box: box}, map[string]any{"x": 10.0, "y": 10.0}); ok {
+		t.Fatal("point outside the box must fail")
+	}
+}

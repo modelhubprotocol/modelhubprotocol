@@ -1,0 +1,195 @@
+package main
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Home is the hub's data directory: discovery file, clients, models.
+// MHP_HOME overrides the default ~/.modelhub.
+func Home() string {
+	if h := os.Getenv("MHP_HOME"); h != "" {
+		return h
+	}
+	d, _ := os.UserHomeDir()
+	return filepath.Join(d, ".modelhub")
+}
+
+// Client is a registered app or agent.
+type Client struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	Reason    string    `json:"reason,omitempty"`
+	Status    string    `json:"status"` // pending, accepted, rejected, revoked
+	Token     string    `json:"token"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// Model is a model in the hub's store.
+type Model struct {
+	ID           string            `json:"id"`
+	Source       string            `json:"source"`
+	Repo         string            `json:"repo"`
+	Revision     string            `json:"revision"`
+	Format       string            `json:"format"`
+	Capabilities []string          `json:"capabilities"`
+	Files        []string          `json:"files"`
+	SHA256       map[string]string `json:"sha256,omitempty"`
+	AddedAt      time.Time         `json:"added_at"`
+}
+
+// Store keeps clients and models on disk under Home().
+type Store struct {
+	mu   sync.Mutex
+	home string
+}
+
+func NewStore(home string) (*Store, error) {
+	for _, d := range []string{home, filepath.Join(home, "models")} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			return nil, err
+		}
+	}
+	return &Store{home: home}, nil
+}
+
+func (s *Store) clientsPath() string { return filepath.Join(s.home, "clients.json") }
+
+func (s *Store) loadClients() (map[string]*Client, error) {
+	m := map[string]*Client{}
+	b, err := os.ReadFile(s.clientsPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return m, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return m, json.Unmarshal(b, &m)
+}
+
+func (s *Store) saveClients(m map[string]*Client) error {
+	b, _ := json.MarshalIndent(m, "", "  ")
+	tmp := s.clientsPath() + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, s.clientsPath())
+}
+
+// Register adds a client as pending, or returns the existing record.
+func (s *Store) Register(id, name, reason string) (*Client, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, err := s.loadClients()
+	if err != nil {
+		return nil, err
+	}
+	if c, ok := m[id]; ok {
+		return c, nil
+	}
+	c := &Client{ID: id, Name: name, Reason: reason, Status: "pending", Token: newToken(), CreatedAt: time.Now().UTC()}
+	m[id] = c
+	return c, s.saveClients(m)
+}
+
+// ByToken finds the client a bearer token belongs to.
+func (s *Store) ByToken(tok string) (*Client, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, err := s.loadClients()
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range m {
+		if tok != "" && c.Token == tok {
+			return c, nil
+		}
+	}
+	return nil, nil
+}
+
+// SetStatus is what the user does: accept, reject or revoke a client.
+func (s *Store) SetStatus(id, status string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, err := s.loadClients()
+	if err != nil {
+		return err
+	}
+	c, ok := m[id]
+	if !ok {
+		return errors.New("no client with id " + id)
+	}
+	c.Status = status
+	return s.saveClients(m)
+}
+
+func (s *Store) Clients() ([]*Client, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, err := s.loadClients()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*Client, 0, len(m))
+	for _, c := range m {
+		out = append(out, c)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+var unsafeID = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
+
+// ModelID is the store's name for a repo at a revision.
+func ModelID(repo, revision string) string {
+	if revision == "" {
+		revision = "main"
+	}
+	return unsafeID.ReplaceAllString(strings.ReplaceAll(repo, "/", "--"), "_") + "@" + unsafeID.ReplaceAllString(revision, "_")
+}
+
+func (s *Store) ModelDir(id string) string { return filepath.Join(s.home, "models", id) }
+
+func (s *Store) SaveModel(m *Model) error {
+	b, _ := json.MarshalIndent(m, "", "  ")
+	return os.WriteFile(filepath.Join(s.ModelDir(m.ID), "model.json"), b, 0o600)
+}
+
+func (s *Store) Model(id string) (*Model, error) {
+	b, err := os.ReadFile(filepath.Join(s.ModelDir(id), "model.json"))
+	if err != nil {
+		return nil, err
+	}
+	var m Model
+	return &m, json.Unmarshal(b, &m)
+}
+
+func (s *Store) Models() ([]*Model, error) {
+	ents, err := os.ReadDir(filepath.Join(s.home, "models"))
+	if err != nil {
+		return nil, err
+	}
+	var out []*Model
+	for _, e := range ents {
+		if m, err := s.Model(e.Name()); err == nil {
+			out = append(out, m)
+		}
+	}
+	return out, nil
+}
+
+func newToken() string {
+	b := make([]byte, 24)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
