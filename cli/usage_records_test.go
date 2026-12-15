@@ -194,3 +194,44 @@ func TestFitTestResultsAreRemembered(t *testing.T) {
 		t.Fatalf("a test whose case could not run must run again: %v", out)
 	}
 }
+
+func TestNeedsNothingCouldServeAreRecorded(t *testing.T) {
+	useFileProbe(t)
+	h, store, c, _ := setupControl(t, &fakeHF{files: map[string][]byte{"org/tiny-gguf/model.gguf": []byte("GGUF tiny")}})
+	a := acceptedAs(t, h, store, "com.example.a")
+	b := acceptedAs(t, h, store, "com.example.b")
+	_, job := h.do("POST", "/mhp/v1/models/download", a, ggufRequest("text.generate"))
+	waitDownload(h, a, job["id"].(string))
+
+	pref := map[string]any{"source": "huggingface", "repo": "org/whisper", "revision": "main", "files": []string{"model.gguf"}}
+	for i := 0; i < 3; i++ {
+		h.do("POST", "/mhp/v1/models/resolve", a, map[string]any{"capability": "speech.transcribe", "preferred": pref})
+	}
+	h.do("POST", "/mhp/v1/models/resolve", b, map[string]any{"capability": "speech.transcribe", "constraints": map[string]any{"formats": []string{"coreml"}}})
+	// Served needs are not recorded: a candidate, and an exact model held.
+	if _, out := h.do("POST", "/mhp/v1/models/resolve", a, map[string]any{"capability": "text.generate"}); out["status"] != "candidates" {
+		t.Fatalf("a need the stored model serves: %v", out)
+	}
+	if _, out := h.do("POST", "/mhp/v1/models/resolve", a, map[string]any{"capability": "speech.diarize",
+		"preferred": map[string]any{"source": "huggingface", "repo": "org/tiny-gguf", "revision": "main"}}); out["status"] != "available" {
+		t.Fatalf("the exact model held: %v", out)
+	}
+
+	_, out := c.do("GET", "/control/v1/needs", nil)
+	needs := out["needs"].([]any)
+	if len(needs) != 2 {
+		t.Fatalf("two needs, one per client and need: %v", needs)
+	}
+	na, nb := needs[0].(map[string]any), needs[1].(map[string]any)
+	if na["client_id"] != "com.example.a" || na["client_name"] != "com.example.a" || na["capability"] != "speech.transcribe" || na["count"] != float64(3) ||
+		na["preferred"].(map[string]any)["repo"] != "org/whisper" || na["first_at"] == nil || na["last_at"] == nil {
+		t.Fatalf("A's need: %v", na)
+	}
+	if nb["client_id"] != "com.example.b" || nb["count"] != float64(1) || nb["preferred"] != nil || nb["formats"].([]any)[0] != "coreml" {
+		t.Fatalf("B's need: %v", nb)
+	}
+	// Clients never see the needs.
+	if code, _ := h.do("GET", "/control/v1/needs", a, nil); code != 404 {
+		t.Fatalf("needs on the loopback port: %d", code)
+	}
+}

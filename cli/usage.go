@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -204,4 +205,76 @@ func (s *Store) DeleteUsage(modelID string) error {
 	}
 	delete(u, modelID)
 	return s.saveUsage(u)
+}
+
+// Need is a need nothing on this computer could serve: a client's resolve that
+// answered missing. Kept in needs.json, shown only through the control interface.
+type Need struct {
+	ClientID   string    `json:"client_id"`
+	Capability string    `json:"capability"`
+	Preferred  *modelRef `json:"preferred,omitempty"`
+	Formats    []string  `json:"formats,omitempty"`
+	Count      int       `json:"count"`
+	FirstAt    time.Time `json:"first_at"`
+	LastAt     time.Time `json:"last_at"`
+}
+
+func (n *Need) key() string {
+	k := n.ClientID + "\x00" + n.Capability + "\x00" + strings.Join(n.Formats, ",")
+	if n.Preferred != nil {
+		k += "\x00" + n.Preferred.Repo + "\x00" + n.Preferred.Revision + "\x00" + strings.Join(n.Preferred.Files, ",")
+	}
+	return k
+}
+
+func (s *Store) needsPath() string { return filepath.Join(s.home, "needs.json") }
+
+func (s *Store) loadNeeds() ([]*Need, error) {
+	var out []*Need
+	b, err := os.ReadFile(s.needsPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return []*Need{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return out, json.Unmarshal(b, &out)
+}
+
+// RecordNeed records a need no model on this computer could serve, counting
+// repeats of the same need by the same client.
+func (s *Store) RecordNeed(n Need) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	needs, err := s.loadNeeds()
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	found := false
+	for _, e := range needs {
+		if e.key() == n.key() {
+			e.Count++
+			e.LastAt = now
+			found = true
+			break
+		}
+	}
+	if !found {
+		n.Count, n.FirstAt, n.LastAt = 1, now, now
+		needs = append(needs, &n)
+	}
+	b, _ := json.MarshalIndent(needs, "", "  ")
+	tmp := s.needsPath() + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, s.needsPath())
+}
+
+// Needs lists the needs nothing on this computer could serve, oldest first.
+func (s *Store) Needs() ([]*Need, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.loadNeeds()
 }

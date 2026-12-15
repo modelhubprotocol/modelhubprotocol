@@ -205,6 +205,12 @@ func (s *Server) resolve(w http.ResponseWriter, r *http.Request, c *Client) {
 		writeJSON(w, 200, map[string]any{"status": "candidates", "candidates": cands})
 		return
 	}
+	// A need nothing on this computer could serve is recorded, for the user.
+	need := Need{ClientID: c.ID, Capability: in.Capability, Formats: in.Constraints.Formats}
+	if in.Preferred != nil && in.Preferred.Repo != "" {
+		need.Preferred = in.Preferred
+	}
+	_ = s.store.RecordNeed(need)
 	writeJSON(w, 200, map[string]any{"status": "missing"})
 }
 

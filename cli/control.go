@@ -15,6 +15,7 @@ package main
 //   GET  /control/v1/models                      every model, its size on disk and the
 //                                                clients that asked for it or ran it
 //   DELETE /control/v1/models/{id}               delete a model and its usage records
+//   GET  /control/v1/needs                       needs nothing on this computer could serve
 
 import (
 	"encoding/json"
@@ -89,7 +90,31 @@ func (s *Server) ControlHandler() http.Handler {
 	mux.HandleFunc("POST /control/v1/downloads/{id}/{action}", s.controlDownloadAction)
 	mux.HandleFunc("GET /control/v1/models", s.controlModels)
 	mux.HandleFunc("DELETE /control/v1/models/{id}", s.controlDeleteModel)
+	mux.HandleFunc("GET /control/v1/needs", s.controlNeeds)
 	return mux
+}
+
+// NeedView is a need as the control interface shows it, with the client's name.
+type NeedView struct {
+	*Need
+	ClientName string `json:"client_name,omitempty"`
+}
+
+func (s *Server) controlNeeds(w http.ResponseWriter, r *http.Request) {
+	needs, err := s.store.Needs()
+	if err != nil {
+		writeErr(w, &APIError{500, "internal", err.Error()})
+		return
+	}
+	out := make([]NeedView, 0, len(needs))
+	for _, n := range needs {
+		v := NeedView{Need: n}
+		if c, _ := s.store.Client(n.ClientID); c != nil {
+			v.ClientName = c.Name
+		}
+		out = append(out, v)
+	}
+	writeJSON(w, 200, map[string]any{"needs": out})
 }
 
 // ModelView is a model as the control interface shows it.

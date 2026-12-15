@@ -47,6 +47,7 @@ What the user does in a hub's own UI, served only on the unix socket given to `-
 | `POST /control/v1/downloads/clear` | remove every download that is not running |
 | `GET /control/v1/models` | every model, its size on disk, and the clients that asked for it or ran it, with their use cases and when (`usage.json`, kept on this computer and never shown to clients); empty for a model no client uses |
 | `DELETE /control/v1/models/{id}` | delete a model and its usage records (refused while its download runs) |
+| `GET /control/v1/needs` | needs nothing on this computer could serve (a `resolve` that answered `missing`), per client, with a count and when (`needs.json`) |
 
 ## Tests
 
