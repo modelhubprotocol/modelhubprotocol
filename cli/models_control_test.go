@@ -19,8 +19,8 @@ func TestControlModelsShowSizeAndUsers(t *testing.T) {
 	for _, m := range out["models"].([]any) {
 		byID[m.(map[string]any)["id"].(string)] = m.(map[string]any)
 	}
-	g := byID["org--tiny-gguf@main"]
-	info, _ := os.Stat(store.ModelDir("org--tiny-gguf@main") + "/model.json")
+	g := byID["org--tiny-gguf@main--model"]
+	info, _ := os.Stat(store.ModelDir("org--tiny-gguf@main--model") + "/model.json")
 	if want := float64(int64(len(gguf)) + info.Size()); g == nil || g["size_bytes"] != want || g["format"] != "gguf" {
 		t.Fatalf("model with its size on disk (%v): %v", want, g)
 	}
@@ -45,29 +45,29 @@ func TestControlDeleteModel(t *testing.T) {
 	_, job := h.do("POST", "/mhp/v1/models/download", a, ggufRequest("text.generate"))
 	waitDownload(h, a, job["id"].(string))
 
-	if code, out := c.do("DELETE", "/control/v1/models/org--tiny-gguf@main", nil); code != 200 || out["deleted"] != "org--tiny-gguf@main" {
+	if code, out := c.do("DELETE", "/control/v1/models/org--tiny-gguf@main--model", nil); code != 200 || out["deleted"] != "org--tiny-gguf@main--model" {
 		t.Fatalf("delete: %d %v", code, out)
 	}
-	if _, err := os.Stat(store.ModelDir("org--tiny-gguf@main")); !os.IsNotExist(err) {
+	if _, err := os.Stat(store.ModelDir("org--tiny-gguf@main--model")); !os.IsNotExist(err) {
 		t.Fatalf("the model's folder must be gone: %v", err)
 	}
-	if u, _ := store.Usage("org--tiny-gguf@main"); len(u) != 0 {
+	if u, _ := store.Usage("org--tiny-gguf@main--model"); len(u) != 0 {
 		t.Fatalf("its usage records must be gone: %v", u)
 	}
 	pref := map[string]any{"source": "huggingface", "repo": "org/tiny-gguf", "revision": "main"}
 	if _, out := h.do("POST", "/mhp/v1/models/resolve", a, map[string]any{"capability": "text.generate", "preferred": pref}); out["status"] == "available" {
 		t.Fatalf("a deleted model must not be offered: %v", out)
 	}
-	if code, _ := c.do("DELETE", "/control/v1/models/org--tiny-gguf@main", nil); code != 404 {
+	if code, _ := c.do("DELETE", "/control/v1/models/org--tiny-gguf@main--model", nil); code != 404 {
 		t.Fatalf("deleting it again: %d, want 404", code)
 	}
 
 	// A model whose download is running is not deleted.
-	storeFakeModel(t, store, "org--other@main", "text.generate")
+	storeFakeModel(t, store, "org--other@main--model", "text.generate")
 	fake.gate = make(chan struct{})
 	_, run := h.do("POST", "/mhp/v1/models/download", a, map[string]any{"source": "huggingface", "repo": "org/other",
 		"capabilities": []string{"text.generate"}, "files": []string{"model.gguf"}})
-	if code, out := c.do("DELETE", "/control/v1/models/org--other@main", nil); code != 409 || errCode(out) != "download_running" {
+	if code, out := c.do("DELETE", "/control/v1/models/org--other@main--model", nil); code != 409 || errCode(out) != "download_running" {
 		t.Fatalf("delete during its download: %d %v", code, out)
 	}
 	close(fake.gate)

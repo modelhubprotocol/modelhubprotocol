@@ -43,7 +43,7 @@ func TestUsageRecordsEveryRequestAndRun(t *testing.T) {
 	h, store := setupHF(t, fake)
 	a := acceptedAs(t, h, store, "com.example.a")
 	b := acceptedAs(t, h, store, "com.example.b")
-	const id = "org--tiny-gguf@main"
+	const id = "org--tiny-gguf@main--model"
 
 	_, job := h.do("POST", "/mhp/v1/models/download", a, ggufRequest("text.generate"))
 	waitDownload(h, a, job["id"].(string))

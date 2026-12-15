@@ -69,10 +69,10 @@ func TestDownloadJoinsTheRunningDownload(t *testing.T) {
 	if n := fake.fetches.Load(); n != 1 {
 		t.Fatalf("the model was fetched %d times, want once", n)
 	}
-	if m, err := store.Model("org--tiny-gguf@main"); err != nil || strings.Join(m.Capabilities, ",") != "text.generate" {
+	if m, err := store.Model("org--tiny-gguf@main--model"); err != nil || strings.Join(m.Capabilities, ",") != "text.generate" {
 		t.Fatalf("what the model can do comes from its files: %v %v", m, err)
 	}
-	if u, _ := store.Usage("org--tiny-gguf@main"); u["com.example.a"] == nil || u["com.example.b"] == nil {
+	if u, _ := store.Usage("org--tiny-gguf@main--model"); u["com.example.a"] == nil || u["com.example.b"] == nil {
 		t.Fatalf("both clients' use cases must be recorded: %v", u)
 	}
 }

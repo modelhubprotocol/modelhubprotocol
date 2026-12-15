@@ -162,6 +162,47 @@ func (s *Store) Clients() ([]*Client, error) {
 
 var unsafeID = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
 
+// StoredModelID is the store's name for a model by its full name: the repo, the
+// revision and, for formats whose repos hold several variants side by side
+// (GGUF quantizations, ONNX exports), the weights files that pick the variant.
+// So two quantizations of one repo are stored apart. A model stored under an
+// id from before this rule keeps it: models are found by their full name
+// (FindModel), not by id.
+func StoredModelID(repo, revision string, files []string) string {
+	var variant []string
+	for _, f := range files {
+		if ext := strings.ToLower(filepath.Ext(f)); ext == ".gguf" || ext == ".onnx" {
+			variant = append(variant, strings.ReplaceAll(strings.TrimSuffix(f, filepath.Ext(f)), "/", "-"))
+		}
+	}
+	id := ModelID(repo, revision)
+	if len(variant) == 0 {
+		return id
+	}
+	sort.Strings(variant)
+	return id + "--" + unsafeID.ReplaceAllString(strings.Join(variant, "_"), "_")
+}
+
+// FindModel is the stored model with this full name: the repo, the revision and
+// every file in files (none given matches any stored files of that repo and
+// revision). With several matches, the first by id.
+func (s *Store) FindModel(repo, revision string, files []string) *Model {
+	if revision == "" {
+		revision = "main"
+	}
+	models, err := s.Models()
+	if err != nil {
+		return nil
+	}
+	sort.Slice(models, func(i, j int) bool { return models[i].ID < models[j].ID })
+	for _, m := range models {
+		if m.Repo == repo && m.Revision == revision && subset(files, m.Files) {
+			return m
+		}
+	}
+	return nil
+}
+
 // ModelID is the store's name for a repo at a revision.
 func ModelID(repo, revision string) string {
 	if revision == "" {

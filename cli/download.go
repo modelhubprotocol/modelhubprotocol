@@ -188,19 +188,7 @@ func (d *Downloader) Start(r DownloadRequest, clientID string) (*Download, *APIE
 			return nil, &APIError{400, "unknown_capability", c}
 		}
 	}
-	id := ModelID(r.Repo, r.Revision)
 	asked := Requester{ClientID: clientID, At: time.Now().UTC()}
-
-	d.mu.Lock()
-	if j := d.runningLocked(id); j != nil {
-		j.RequestedBy = append(j.RequestedBy, asked)
-		d.saveLocked()
-		c := j.Download
-		d.mu.Unlock()
-		return &c, nil
-	}
-	d.mu.Unlock()
-
 	files := r.Files
 	if len(files) == 0 {
 		var err error
@@ -219,10 +207,11 @@ func (d *Downloader) Start(r DownloadRequest, clientID string) (*Download, *APIE
 	if detectFormat("", files) == "" {
 		return nil, &APIError{400, "unsupported_format", "no gguf, onnx, mlx or coreml files in the request"}
 	}
+	id := StoredModelID(r.Repo, r.Revision, files)
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	// Another request may have started this model's download while the files were listed.
+	// A model already being downloaded under its full name: join that download.
 	if j := d.runningLocked(id); j != nil {
 		j.RequestedBy = append(j.RequestedBy, asked)
 		d.saveLocked()
@@ -234,7 +223,8 @@ func (d *Downloader) Start(r DownloadRequest, clientID string) (*Download, *APIE
 	// A model is downloaded once: when the store already holds this repo at this
 	// revision with every file asked for, nothing is fetched and the answer is a
 	// download that is already done.
-	if total, ok := d.stored(r, files); ok {
+	if m, total, ok := d.stored(r, files); ok {
+		j.ModelID = m.ID
 		j.Status, j.Done, j.Total, j.EndedAt = "done", total, total, &asked.At
 		d.jobs[j.ID] = j
 		d.saveLocked()
@@ -355,13 +345,13 @@ func (d *Downloader) finish(j *Job, status string, err error) {
 	d.saveLocked()
 }
 
-// stored reports whether the store holds r.Repo at r.Revision with every file in
-// files on disk, each matching the hash the request gives for it, and the files'
-// total size.
-func (d *Downloader) stored(r DownloadRequest, files []string) (int64, bool) {
-	m, err := d.store.Model(ModelID(r.Repo, r.Revision))
-	if err != nil || m.Repo != r.Repo || m.Revision != r.Revision {
-		return 0, false
+// stored finds the stored model with the request's full name (r.Repo at
+// r.Revision with every file in files), its files on disk and matching the
+// hashes the request gives, and the files' total size.
+func (d *Downloader) stored(r DownloadRequest, files []string) (*Model, int64, bool) {
+	m := d.store.FindModel(r.Repo, r.Revision, files)
+	if m == nil {
+		return nil, 0, false
 	}
 	have := map[string]bool{}
 	for _, f := range m.Files {
@@ -371,18 +361,18 @@ func (d *Downloader) stored(r DownloadRequest, files []string) (int64, bool) {
 	var total int64
 	for _, f := range files {
 		if !have[f] {
-			return 0, false
+			return nil, 0, false
 		}
 		st, err := os.Stat(filepath.Join(dir, f))
 		if err != nil || st.IsDir() {
-			return 0, false
+			return nil, 0, false
 		}
 		if want, ok := r.FilesSHA256[f]; ok && !strings.EqualFold(want, m.SHA256[f]) {
-			return 0, false
+			return nil, 0, false
 		}
 		total += st.Size()
 	}
-	return total, true
+	return m, total, true
 }
 
 func (d *Downloader) run(ctx context.Context, j *Job) {

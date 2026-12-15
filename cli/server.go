@@ -181,14 +181,11 @@ func (s *Server) resolve(w http.ResponseWriter, r *http.Request, c *Client) {
 		return
 	}
 	if in.Preferred != nil && in.Preferred.Repo != "" {
-		want := ModelID(in.Preferred.Repo, in.Preferred.Revision)
-		for _, m := range models {
-			// The exact model asked for is handed over, whatever the client says
-			// it will use it for.
-			if m.ID == want && subset(in.Preferred.Files, m.Files) {
-				writeJSON(w, 200, map[string]any{"status": "available", "model": m})
-				return
-			}
+		// The exact model asked for, by its full name, is handed over, whatever
+		// the client says it will use it for.
+		if m := s.store.FindModel(in.Preferred.Repo, in.Preferred.Revision, in.Preferred.Files); m != nil {
+			writeJSON(w, 200, map[string]any{"status": "available", "model": m})
+			return
 		}
 	}
 	supported := SupportedFormats()

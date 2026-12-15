@@ -69,14 +69,15 @@
 <pre><code>POST /mhp/v1/models/resolve
 {
   "capability": "speech.transcribe",
-  "preferred": { "source": "huggingface", "repo": "org/model-name", "revision": "main",
-                 "files": ["model-q4.gguf"] },
+  "preferred": { "source": "huggingface", "repo": "org/model-name-GGUF", "revision": "main",
+                 "files": ["model-name-Q4_K_M.gguf"] },
   "constraints": { "languages": ["en", "es"], "max_memory_mb": 4000 }
 }</code></pre>
+    <p>A client names the exact model it wants by its Hugging Face name: the repository, the revision and, where the repository holds several quantizations (as GGUF repositories do), the file, given in <code>files</code>. An MLX repository name already carries its quantization, so the repository and revision are enough. The hub stores each model by this full name, so two quantizations of one repository are kept side by side and never replace each other.</p>
     <p>The hub answers with one of:</p>
     <table>
       <tr><th><code>"status"</code></th><th>Meaning</th><th>What the client does next</th></tr>
-      <tr><td><code>available</code></td><td>The exact model asked for is on the computer: the same repository and revision and, when <code>files</code> is given, those files (within a repository, the files tell one quantization from another). The hub hands it over whatever the capability.</td><td>Use it (section 9).</td></tr>
+      <tr><td><code>available</code></td><td>The exact model asked for, by its full name, is on the computer. The hub hands it over whatever the capability.</td><td>Use it (section 9).</td></tr>
       <tr><td><code>candidates</code></td><td>The exact model is not there, but models the hub holds look able to serve the capability, judged from their own files. The response lists them; the client's fit tests decide.</td><td>Test the candidates (section 7); if none passes, download the exact model (section 8).</td></tr>
       <tr><td><code>missing</code></td><td>The exact model is not there, and no model the hub holds looks able to serve the capability.</td><td>Download (section 8).</td></tr>
     </table>

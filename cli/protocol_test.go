@@ -343,7 +343,7 @@ func TestDownloadOfAStoredModelFetchesNothing(t *testing.T) {
 	for _, r := range []map[string]any{{"source": "huggingface", "repo": "org/tiny-gguf", "revision": "main",
 		"capabilities": []string{"text.generate"}, "files": []string{"model.gguf"}}, req} {
 		code, again := h.do("POST", "/mhp/v1/models/download", tok, r)
-		if code != 202 || again["status"] != "done" || again["model_id"] != "org--tiny-gguf@main" ||
+		if code != 202 || again["status"] != "done" || again["model_id"] != "org--tiny-gguf@main--model" ||
 			again["bytes_done"] != float64(len(gguf)) || again["bytes_total"] != float64(len(gguf)) {
 			t.Fatalf("download of a stored model: %d %v", code, again)
 		}
