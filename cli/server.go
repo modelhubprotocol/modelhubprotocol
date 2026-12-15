@@ -249,11 +249,12 @@ func (s *Server) runModel(c *Client, id, capability string, input map[string]any
 	if !ok || e.Available() != nil {
 		return nil, &APIError{400, "unsupported_format", m.Format}
 	}
+	t0 := time.Now()
 	out, err := e.Run(m, s.store.ModelDir(id), capability, input)
 	if err != nil {
 		return nil, &APIError{500, "run_failed", err.Error()}
 	}
-	_ = s.store.RecordUse(id, c.ID, capability)
+	_ = s.store.RecordRun(id, c.ID, capability, time.Since(t0))
 	return out, nil
 }
 
@@ -309,6 +310,7 @@ func (s *Server) runStream(w http.ResponseWriter, c *Client, id, capability stri
 		}
 	}
 	var out map[string]any
+	t0 := time.Now()
 	if st, ok := e.(Streamer); ok {
 		out, err = st.RunStream(m, s.store.ModelDir(id), capability, input, func(p map[string]any) { send("piece", p) })
 	} else {
@@ -318,7 +320,7 @@ func (s *Server) runStream(w http.ResponseWriter, c *Client, id, capability stri
 		send("error", map[string]any{"error": map[string]string{"code": "run_failed", "message": err.Error()}})
 		return
 	}
-	_ = s.store.RecordUse(id, c.ID, capability)
+	_ = s.store.RecordRun(id, c.ID, capability, time.Since(t0))
 	send("done", map[string]any{"output": out})
 }
 
