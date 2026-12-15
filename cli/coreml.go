@@ -37,6 +37,14 @@ func coremlHelper() string {
 	return ""
 }
 
+// Capabilities: the Core ML helper transcribes speech, with the models it knows.
+func (e *coremlEngine) Capabilities(repo string, files []string, config []byte) []string {
+	if _, err := coremlKind(&Model{Repo: repo}); err != nil {
+		return nil
+	}
+	return []string{"speech.transcribe"}
+}
+
 func (e *coremlEngine) Available() error {
 	if coremlHelper() == "" {
 		return fmt.Errorf("mhp-coreml helper not built (swift build -c release in cli/coreml-helper)")

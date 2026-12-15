@@ -6,8 +6,9 @@
 // more {"piece": {...}} lines (only when streaming text) and one {"output": {...}}
 // or {"error": "..."} line.
 //
-// text.generate (lm): the prompt as one user message through the model's chat
-// template, max_tokens default 128. vision.describe (vlm): the prompt (default
+// text.generate (lm and vlm): the prompt as one user message through the
+// model's chat template, max_tokens default 128; a vision model answers it with
+// no image. vision.describe (vlm): the prompt (default
 // "Describe this image.") with the image, max_tokens default 256. vision.ground
 // (vlm): UI-Venus's grounding prompt; the answer's [x,y] is on a 0..1000 grid and
 // is scaled to the image's pixels. Decoding is greedy (temperature 0).
@@ -181,7 +182,10 @@ func runLM(_ context: ModelContext, _ cap: String, _ input: [String: Any], strea
     return ["text": text]
 }
 
-func runVLM(_ context: ModelContext, _ cap: String, _ input: [String: Any], maxPixels: Int?) async throws -> [String: Any] {
+func runVLM(_ context: ModelContext, _ cap: String, _ input: [String: Any], maxPixels: Int?, stream: Bool) async throws -> [String: Any] {
+    if cap == "text.generate" {
+        return try await runLM(context, cap, input, stream: stream)
+    }
     let url = try imageURL(input)
     func ask(_ prompt: String, _ maxTokens: Int) async throws -> String {
         var userInput = UserInput(prompt: prompt, images: [.url(url)])
@@ -244,7 +248,7 @@ while let line = readLine() {
         let stream = req["stream"] as? Bool ?? false
         let output: [String: Any] = try await container.perform { context in
             kind == "vlm"
-                ? try await runVLM(context, cap, input, maxPixels: maxPixels)
+                ? try await runVLM(context, cap, input, maxPixels: maxPixels, stream: stream && cap == "text.generate")
                 : try await runLM(context, cap, input, stream: stream && cap == "text.generate")
         }
         emit(["output": output])

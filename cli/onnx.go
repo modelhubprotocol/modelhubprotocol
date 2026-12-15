@@ -41,6 +41,11 @@ func onnxLibPath() string {
 	return ""
 }
 
+// Capabilities: the ONNX engine runs BERT-style sentence embedding models.
+func (e *onnxEngine) Capabilities(repo string, files []string, config []byte) []string {
+	return []string{"text.embed"}
+}
+
 func (e *onnxEngine) Available() error {
 	if onnxLibPath() == "" {
 		return fmt.Errorf("ONNX Runtime library not found (install onnxruntime)")

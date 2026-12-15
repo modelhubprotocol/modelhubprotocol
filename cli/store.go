@@ -177,13 +177,24 @@ func (s *Store) SaveModel(m *Model) error {
 	return os.WriteFile(filepath.Join(s.ModelDir(m.ID), "model.json"), b, 0o600)
 }
 
+// Model reads a stored model. Its capabilities are worked out again from its
+// files each time, by its format's engine, so what it can do never depends on
+// what clients declared.
 func (s *Store) Model(id string) (*Model, error) {
 	b, err := os.ReadFile(filepath.Join(s.ModelDir(id), "model.json"))
 	if err != nil {
 		return nil, err
 	}
 	var m Model
-	return &m, json.Unmarshal(b, &m)
+	if err := json.Unmarshal(b, &m); err != nil {
+		return nil, err
+	}
+	config, _ := os.ReadFile(filepath.Join(s.ModelDir(id), "config.json"))
+	m.Capabilities = modelCapabilities(m.Format, m.Repo, m.Files, config)
+	if m.Capabilities == nil {
+		m.Capabilities = []string{}
+	}
+	return &m, nil
 }
 
 func (s *Store) Models() ([]*Model, error) {

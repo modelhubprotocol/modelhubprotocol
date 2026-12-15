@@ -46,6 +46,45 @@ func mlxHelper() string {
 	return ""
 }
 
+// mlxIsVision reports whether an MLX model's config.json describes a model
+// that takes images: it has a vision_config.
+func mlxIsVision(config []byte) bool {
+	var c map[string]json.RawMessage
+	if json.Unmarshal(config, &c) != nil {
+		return false
+	}
+	_, ok := c["vision_config"]
+	return ok
+}
+
+// Capabilities, from config.json: a model with a model_type generates text; one
+// that also has a vision_config takes images too (vision.describe, and
+// vision.ground with the UI-Venus prompt). Without a readable config.json the
+// model cannot be loaded, so it can do nothing.
+func (e *mlxEngine) Capabilities(repo string, files []string, config []byte) []string {
+	var c struct {
+		ModelType string `json:"model_type"`
+	}
+	if json.Unmarshal(config, &c) != nil || c.ModelType == "" {
+		return nil
+	}
+	if mlxIsVision(config) {
+		return []string{"text.generate", "vision.describe", "vision.ground"}
+	}
+	return []string{"text.generate"}
+}
+
+// mlxKind is the loader mhp-mlx needs for the model in dir: "vlm" for a model
+// that takes images, else "lm". It comes from config.json, never from the
+// capabilities clients asked for.
+func mlxKind(dir string) string {
+	b, _ := os.ReadFile(filepath.Join(dir, "config.json"))
+	if mlxIsVision(b) {
+		return "vlm"
+	}
+	return "lm"
+}
+
 func (e *mlxEngine) Available() error {
 	if mlxHelper() == "" {
 		return fmt.Errorf("mhp-mlx not found (build mlx-helper or set MHP_MLX_HELPER)")
@@ -59,13 +98,7 @@ func (e *mlxEngine) worker(m *Model, dir string) (*mlxWorker, error) {
 	if w, ok := e.workers[m.ID]; ok && !w.dead {
 		return w, nil
 	}
-	kind := "lm"
-	for _, c := range m.Capabilities {
-		if strings.HasPrefix(c, "vision.") {
-			kind = "vlm"
-		}
-	}
-	cmd := exec.Command(mlxHelper(), dir, kind)
+	cmd := exec.Command(mlxHelper(), dir, mlxKind(dir))
 	in, _ := cmd.StdinPipe()
 	outPipe, _ := cmd.StdoutPipe()
 	cmd.Stderr = os.Stderr

@@ -280,6 +280,9 @@ type fakeStreamer struct{}
 
 func (fakeStreamer) Format() string   { return "fake" }
 func (fakeStreamer) Available() error { return nil }
+func (fakeStreamer) Capabilities(repo string, files []string, config []byte) []string {
+	return []string{"text.generate"}
+}
 func (fakeStreamer) Run(m *Model, dir, c string, in map[string]any) (map[string]any, error) {
 	return map[string]any{"text": "Hello world"}, nil
 }

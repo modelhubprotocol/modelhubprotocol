@@ -178,7 +178,8 @@ func (s *Server) resolve(w http.ResponseWriter, r *http.Request, c *Client) {
 	if in.Preferred != nil && in.Preferred.Repo != "" {
 		want := ModelID(in.Preferred.Repo, in.Preferred.Revision)
 		for _, m := range models {
-			if m.ID == want {
+			// The preferred model is offered only when it can serve the need.
+			if m.ID == want && contains(m.Capabilities, in.Capability) {
 				writeJSON(w, 200, map[string]any{"status": "available", "model": m})
 				return
 			}
@@ -213,13 +214,9 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request, c *Client) {
 		writeErr(w, apiErr)
 		return
 	}
-	// Every request records the client's use case for the model, and adds it to
-	// a model already stored (a running download adds it when it finishes).
+	// Every request records the client's use case for the model, in the usage
+	// records only: it never changes what the model is said to do.
 	if err := s.store.RecordAsk(job.ModelID, c.ID, in.Capabilities); err != nil {
-		writeErr(w, &APIError{500, "internal", err.Error()})
-		return
-	}
-	if err := s.store.AddCapabilities(job.ModelID, in.Capabilities); err != nil {
 		writeErr(w, &APIError{500, "internal", err.Error()})
 		return
 	}

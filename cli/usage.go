@@ -118,20 +118,3 @@ func (s *Store) DeleteUsage(modelID string) error {
 	delete(u, modelID)
 	return s.saveUsage(u)
 }
-
-// AddCapabilities adds capabilities to a stored model, so clients that ask for
-// any of them are offered it. It does nothing for a model not in the store.
-func (s *Store) AddCapabilities(modelID string, caps []string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	m, err := s.Model(modelID)
-	if err != nil {
-		return nil
-	}
-	merged := union(m.Capabilities, caps)
-	if len(merged) == len(m.Capabilities) {
-		return nil
-	}
-	m.Capabilities = merged
-	return s.SaveModel(m)
-}

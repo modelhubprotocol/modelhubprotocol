@@ -13,6 +13,9 @@ type usageEngine struct{}
 
 func (usageEngine) Format() string   { return "fake-usage" }
 func (usageEngine) Available() error { return nil }
+func (usageEngine) Capabilities(repo string, files []string, config []byte) []string {
+	return []string{"text.generate", "vision.describe"}
+}
 func (usageEngine) Run(m *Model, dir, capability string, input map[string]any) (map[string]any, error) {
 	return map[string]any{"text": "ok"}, nil
 }
@@ -50,25 +53,31 @@ func TestUsageRecordsEveryRequestAndRun(t *testing.T) {
 	}
 	firstAsked := *u["com.example.a"].FirstAsked
 
-	// Another client asks for the stored model with another use case: nothing is
-	// fetched, and its use case is recorded for it and added to the model.
-	if _, out := h.do("POST", "/mhp/v1/models/download", b, ggufRequest("text.embed")); out["status"] != "done" {
+	// Another client asks for the stored model: nothing is fetched, and its use
+	// case is recorded for it.
+	if _, out := h.do("POST", "/mhp/v1/models/download", b, ggufRequest("text.generate")); out["status"] != "done" {
 		t.Fatalf("stored model: %v", out)
 	}
-	m, _ := store.Model(id)
-	if !contains(m.Capabilities, "text.generate") || !contains(m.Capabilities, "text.embed") {
-		t.Fatalf("the stored model must carry every use case asked for: %v", m.Capabilities)
-	}
 	time.Sleep(10 * time.Millisecond)
-	// The first client asks again with one more use case.
-	h.do("POST", "/mhp/v1/models/download", a, ggufRequest("text.generate", "vision.describe"))
+	// The first client asks again.
+	h.do("POST", "/mhp/v1/models/download", a, ggufRequest("text.generate"))
 	u, _ = store.Usage(id)
 	ua, ub := u["com.example.a"], u["com.example.b"]
-	if strings.Join(ua.Capabilities, ",") != "text.generate,vision.describe" || !ua.FirstAsked.Equal(firstAsked) || !ua.LastAsked.After(firstAsked) {
-		t.Fatalf("every request adds to the record and moves last_asked: %+v", ua)
+	if strings.Join(ua.Capabilities, ",") != "text.generate" || !ua.FirstAsked.Equal(firstAsked) || !ua.LastAsked.After(firstAsked) {
+		t.Fatalf("every request moves last_asked: %+v", ua)
 	}
-	if ub == nil || strings.Join(ub.Capabilities, ",") != "text.embed" || ub.FirstUsed != nil {
+	if ub == nil || strings.Join(ub.Capabilities, ",") != "text.generate" || ub.FirstUsed != nil {
 		t.Fatalf("the second client's record: %+v", ub)
+	}
+	// A use case the model cannot serve is refused and recorded nowhere.
+	if code, out := h.do("POST", "/mhp/v1/models/download", b, ggufRequest("text.embed")); code != 400 || errCode(out) != "capability_unsupported" {
+		t.Fatalf("a GGUF model asked for text.embed: %d %v", code, out)
+	}
+	if u, _ = store.Usage(id); strings.Join(u["com.example.b"].Capabilities, ",") != "text.generate" {
+		t.Fatalf("a refused request must add nothing: %+v", u["com.example.b"])
+	}
+	if m, _ := store.Model(id); strings.Join(m.Capabilities, ",") != "text.generate" {
+		t.Fatalf("what the model can do comes from its files: %v", m.Capabilities)
 	}
 	if fake.fetches.Load() != 1 {
 		t.Fatalf("the model was fetched %d times, want once", fake.fetches.Load())

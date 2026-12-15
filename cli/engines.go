@@ -20,8 +20,22 @@ type Engine interface {
 	Format() string
 	// Available reports whether the engine's runtime is installed.
 	Available() error
+	// Capabilities is what a model can do, decided from the model's own files:
+	// its repo, its file list and its config.json (nil when it has none). What
+	// clients declare never changes it.
+	Capabilities(repo string, files []string, config []byte) []string
 	// Run executes one capability on a model with a JSON input and returns a JSON output.
 	Run(m *Model, dir, capability string, input map[string]any) (map[string]any, error)
+}
+
+// modelCapabilities is what a model of this format can do, or nil when no engine
+// runs the format.
+func modelCapabilities(format, repo string, files []string, config []byte) []string {
+	e, ok := engines[format]
+	if !ok {
+		return nil
+	}
+	return e.Capabilities(repo, files, config)
 }
 
 // Streamer is an engine that can send its output in pieces as it is produced.
@@ -75,6 +89,11 @@ func llamaServerPath() string {
 	}
 	p, _ := exec.LookPath("llama-server")
 	return p
+}
+
+// Capabilities: llama-server generates text.
+func (e *ggufEngine) Capabilities(repo string, files []string, config []byte) []string {
+	return []string{"text.generate"}
 }
 
 func (e *ggufEngine) Available() error {

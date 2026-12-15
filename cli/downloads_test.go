@@ -49,7 +49,7 @@ func TestDownloadJoinsTheRunningDownload(t *testing.T) {
 	b := acceptedAs(t, h, store, "com.example.b")
 
 	_, first := h.do("POST", "/mhp/v1/models/download", a, ggufRequest("text.generate"))
-	code, second := h.do("POST", "/mhp/v1/models/download", b, ggufRequest("text.embed"))
+	code, second := h.do("POST", "/mhp/v1/models/download", b, ggufRequest("text.generate"))
 	if code != 202 || second["id"] != first["id"] || second["status"] != "running" {
 		t.Fatalf("a second request must join the running download %v: %d %v", first["id"], code, second)
 	}
@@ -69,9 +69,11 @@ func TestDownloadJoinsTheRunningDownload(t *testing.T) {
 	if n := fake.fetches.Load(); n != 1 {
 		t.Fatalf("the model was fetched %d times, want once", n)
 	}
-	m, err := store.Model("org--tiny-gguf@main")
-	if err != nil || !contains(m.Capabilities, "text.generate") || !contains(m.Capabilities, "text.embed") {
-		t.Fatalf("the model must carry both clients' capabilities: %v %v", m, err)
+	if m, err := store.Model("org--tiny-gguf@main"); err != nil || strings.Join(m.Capabilities, ",") != "text.generate" {
+		t.Fatalf("what the model can do comes from its files: %v %v", m, err)
+	}
+	if u, _ := store.Usage("org--tiny-gguf@main"); u["com.example.a"] == nil || u["com.example.b"] == nil {
+		t.Fatalf("both clients' use cases must be recorded: %v", u)
 	}
 }
 

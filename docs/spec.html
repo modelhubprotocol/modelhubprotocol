@@ -51,6 +51,7 @@
 
     <h2 id="capabilities">5. Capabilities</h2>
     <p>A capability names what a model does, independent of which model does it. Clients ask by capability so the hub can offer a model it already has.</p>
+    <p>What a model can do is decided by the hub from the model's own files (for example its configuration: whether it takes images), never from what clients declare. A client says what it needs, and the hub offers what can serve it: a model that takes images can also serve a text need; a text-only model never serves an image need.</p>
     <table>
       <tr><th>Capability</th><th>What the model does</th></tr>
       <tr><td><code>text.generate</code></td><td>Writes text from a prompt.</td></tr>
@@ -74,9 +75,9 @@
     <p>The hub answers with one of:</p>
     <table>
       <tr><th><code>"status"</code></th><th>Meaning</th><th>What the client does next</th></tr>
-      <tr><td><code>available</code></td><td>The preferred model is on the computer.</td><td>Use it (section 9).</td></tr>
-      <tr><td><code>candidates</code></td><td>The preferred model is not there, but models with the same capability are. The response lists them.</td><td>Test a candidate (section 7), or download (section 8).</td></tr>
-      <tr><td><code>missing</code></td><td>No model with that capability is on the computer.</td><td>Download (section 8).</td></tr>
+      <tr><td><code>available</code></td><td>The preferred model is on the computer and can serve the capability.</td><td>Use it (section 9).</td></tr>
+      <tr><td><code>candidates</code></td><td>The preferred model is not there, or cannot serve the capability, but other models that can serve it are. The response lists them.</td><td>Test a candidate (section 7), or download (section 8).</td></tr>
+      <tr><td><code>missing</code></td><td>No model on the computer can serve that capability.</td><td>Download (section 8).</td></tr>
     </table>
 
     <h2 id="tests">7. Testing whether a model fits</h2>
@@ -104,9 +105,9 @@
   "capabilities": ["speech.transcribe"],
   "files": ["model.safetensors", "config.json"],
   "files_sha256": { "model.safetensors": "..." } }</code></pre>
-    <p><code>capabilities</code> is required: it tells the hub what the model is for, so it can offer it to other clients that ask for the same capability. <code>files</code> is optional; without it the hub downloads every file in the repository. <code>bytes_total</code> in the progress report counts only files whose size is known in advance, so <code>bytes_done</code> can end slightly above it.</p>
+    <p><code>capabilities</code> is required: what the client needs from the model. The hub decides what the model can do from its files before downloading it (for an MLX model, from its <code>config.json</code>); a request whose capabilities the model cannot serve is refused with <code>capability_unsupported</code>, and nothing is downloaded or recorded. <code>files</code> is optional; without it the hub downloads every file in the repository. <code>bytes_total</code> in the progress report counts only files whose size is known in advance, so <code>bytes_done</code> can end slightly above it.</p>
     <p>The hub downloads into its own store and reports progress at <code>GET /mhp/v1/downloads/{id}</code>. The hub MUST check the hashes the client gives, and MUST NOT download file types that can run code when loaded (for example pickle files such as <code>.bin</code>, <code>.pt</code> or <code>.ckpt</code>): a request that would download one is refused with <code>code_file_refused</code>, and there is no way for a client or the user to allow it. Weight files inside Core ML bundles (<code>.mlmodelc</code>, <code>.mlpackage</code>) are plain data and are not refused.</p>
-    <p>A model is downloaded once, whichever client asked for it. A request for a model the hub already holds, at that revision and with every file asked for, is answered with a download that is already done, and nothing is fetched. A request for a model the hub is downloading gets that download: the same <code>id</code> and progress. Every request adds its <code>capabilities</code> to the model, including a request for a model the hub already holds, so the hub can offer the model to clients that ask for any of them.</p>
+    <p>A model is downloaded once, whichever client asked for it. A request for a model the hub already holds, at that revision and with every file asked for, is answered with a download that is already done, and nothing is fetched. A request for a model the hub is downloading gets that download: the same <code>id</code> and progress. The hub records every accepted request's <code>capabilities</code> as that client's use case for the model, a request for a model it already holds included; they never change what the model is said to do.</p>
     <p>The progress report's <code>status</code> is <code>running</code>, <code>done</code>, <code>failed</code> (with an <code>error</code>) or <code>cancelled</code>: the user can cancel a download in the hub, and retry it under the same <code>id</code>.</p>
 
     <h2 id="use">9. Loading and using a model</h2>
@@ -130,7 +131,7 @@
     <p>When a client names a preferred model, it SHOULD name one in a format the hub supports.</p>
 
     <h2 id="errors">11. Errors</h2>
-    <p>Errors use HTTP status codes with a body <code>{"error": {"code": "...", "message": "..."}}</code>. Codes include <code>not_registered</code>, <code>not_accepted</code>, <code>revoked</code>, <code>unknown_capability</code>, <code>model_not_found</code>, <code>unsupported_format</code>, <code>hash_mismatch</code>, <code>code_file_refused</code> and <code>insufficient_memory</code>.</p>
+    <p>Errors use HTTP status codes with a body <code>{"error": {"code": "...", "message": "..."}}</code>. Codes include <code>not_registered</code>, <code>not_accepted</code>, <code>revoked</code>, <code>unknown_capability</code>, <code>model_not_found</code>, <code>unsupported_format</code>, <code>hash_mismatch</code>, <code>code_file_refused</code>, <code>capability_unsupported</code> and <code>insufficient_memory</code>.</p>
   </main>
   <footer>Model Hub Protocol, version 0.1. Licensed under Apache-2.0. <a href="https://github.com/modelhubprotocol/modelhubprotocol">Source on GitHub</a>.</footer>
 </body>
