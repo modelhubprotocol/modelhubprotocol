@@ -213,6 +213,16 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request, c *Client) {
 		writeErr(w, apiErr)
 		return
 	}
+	// Every request records the client's use case for the model, and adds it to
+	// a model already stored (a running download adds it when it finishes).
+	if err := s.store.RecordAsk(job.ModelID, c.ID, in.Capabilities); err != nil {
+		writeErr(w, &APIError{500, "internal", err.Error()})
+		return
+	}
+	if err := s.store.AddCapabilities(job.ModelID, in.Capabilities); err != nil {
+		writeErr(w, &APIError{500, "internal", err.Error()})
+		return
+	}
 	writeJSON(w, 202, job)
 }
 
@@ -225,8 +235,9 @@ func (s *Server) downloadStatus(w http.ResponseWriter, r *http.Request, c *Clien
 	writeJSON(w, 200, j)
 }
 
-// runModel loads the model's engine and runs one capability.
-func (s *Server) runModel(id, capability string, input map[string]any) (map[string]any, *APIError) {
+// runModel loads the model's engine, runs one capability for client c, and
+// records the use.
+func (s *Server) runModel(c *Client, id, capability string, input map[string]any) (map[string]any, *APIError) {
 	m, err := s.store.Model(id)
 	if err != nil {
 		return nil, &APIError{404, "model_not_found", id}
@@ -242,6 +253,7 @@ func (s *Server) runModel(id, capability string, input map[string]any) (map[stri
 	if err != nil {
 		return nil, &APIError{500, "run_failed", err.Error()}
 	}
+	_ = s.store.RecordUse(id, c.ID, capability)
 	return out, nil
 }
 
@@ -256,10 +268,10 @@ func (s *Server) run(w http.ResponseWriter, r *http.Request, c *Client) {
 		return
 	}
 	if in.Stream {
-		s.runStream(w, r.PathValue("id"), in.Capability, in.Input)
+		s.runStream(w, c, r.PathValue("id"), in.Capability, in.Input)
 		return
 	}
-	out, apiErr := s.runModel(r.PathValue("id"), in.Capability, in.Input)
+	out, apiErr := s.runModel(c, r.PathValue("id"), in.Capability, in.Input)
 	if apiErr != nil {
 		writeErr(w, apiErr)
 		return
@@ -270,7 +282,7 @@ func (s *Server) run(w http.ResponseWriter, r *http.Request, c *Client) {
 // runStream answers with server-sent events: one "piece" event per piece of
 // output, then one "done" event with the whole output, or one "error" event.
 // Engines that cannot stream send a single "done" event.
-func (s *Server) runStream(w http.ResponseWriter, id, capability string, input map[string]any) {
+func (s *Server) runStream(w http.ResponseWriter, c *Client, id, capability string, input map[string]any) {
 	m, err := s.store.Model(id)
 	if err != nil {
 		writeErr(w, &APIError{404, "model_not_found", id})
@@ -306,6 +318,7 @@ func (s *Server) runStream(w http.ResponseWriter, id, capability string, input m
 		send("error", map[string]any{"error": map[string]string{"code": "run_failed", "message": err.Error()}})
 		return
 	}
+	_ = s.store.RecordUse(id, c.ID, capability)
 	send("done", map[string]any{"output": out})
 }
 
@@ -348,7 +361,7 @@ func (s *Server) test(w http.ResponseWriter, r *http.Request, c *Client) {
 	passed := 0
 	for i, tc := range in.Suite.Cases {
 		t0 := time.Now()
-		out, apiErr := s.runModel(r.PathValue("id"), in.Suite.Capability, tc.Input)
+		out, apiErr := s.runModel(c, r.PathValue("id"), in.Suite.Capability, tc.Input)
 		res := result{Index: i, Millis: time.Since(t0).Milliseconds()}
 		if apiErr != nil {
 			res.Error = apiErr.Code + ": " + apiErr.Message
