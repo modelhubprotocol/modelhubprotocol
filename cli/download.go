@@ -23,7 +23,6 @@ type DownloadRequest struct {
 	Capabilities []string          `json:"capabilities"`
 	Files        []string          `json:"files"`
 	FilesSHA256  map[string]string `json:"files_sha256"`
-	AllowCode    bool              `json:"allow_code_files"`
 }
 
 // Download tracks one download's progress.
@@ -36,7 +35,7 @@ type Download struct {
 	Error   string `json:"error,omitempty"`
 }
 
-// File types that can run code when loaded (pickle based); refused unless allowed.
+// File types that can run code when loaded (pickle based); never downloaded.
 var codeRunningExt = map[string]bool{".bin": true, ".pt": true, ".pth": true, ".pkl": true, ".pickle": true, ".ckpt": true}
 
 // isCodeFile reports pickle-style files that can run code when loaded. A .bin
@@ -101,8 +100,8 @@ func (d *Downloader) Start(r DownloadRequest) (*Download, *APIError) {
 		}
 	}
 	for _, f := range files {
-		if isCodeFile(f) && !r.AllowCode {
-			return nil, &APIError{400, "code_file_refused", f + " can run code when loaded; resend with allow_code_files after the user allows it"}
+		if isCodeFile(f) {
+			return nil, &APIError{400, "code_file_refused", f + " can run code when loaded; the hub does not download such files"}
 		}
 		if strings.Contains(f, "..") || strings.HasPrefix(f, "/") {
 			return nil, &APIError{400, "bad_request", "bad file name " + f}

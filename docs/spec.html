@@ -105,7 +105,7 @@
   "files": ["model.safetensors", "config.json"],
   "files_sha256": { "model.safetensors": "..." } }</code></pre>
     <p><code>capabilities</code> is required: it tells the hub what the model is for, so it can offer it to other clients that ask for the same capability. <code>files</code> is optional; without it the hub downloads every file in the repository. <code>bytes_total</code> in the progress report counts only files whose size is known in advance, so <code>bytes_done</code> can end slightly above it.</p>
-    <p>The hub downloads into its own store and reports progress at <code>GET /mhp/v1/downloads/{id}</code>. The hub MUST check the hashes the client gives, and SHOULD refuse file types that can run code when loaded (for example pickle files such as <code>.bin</code>, <code>.pt</code> or <code>.ckpt</code>) unless the user allows them. Weight files inside Core ML bundles (<code>.mlmodelc</code>, <code>.mlpackage</code>) are plain data and are not refused. A model is downloaded once, whichever client asked for it.</p>
+    <p>The hub downloads into its own store and reports progress at <code>GET /mhp/v1/downloads/{id}</code>. The hub MUST check the hashes the client gives, and MUST NOT download file types that can run code when loaded (for example pickle files such as <code>.bin</code>, <code>.pt</code> or <code>.ckpt</code>): a request that would download one is refused with <code>code_file_refused</code>, and there is no way for a client or the user to allow it. Weight files inside Core ML bundles (<code>.mlmodelc</code>, <code>.mlpackage</code>) are plain data and are not refused. A model is downloaded once, whichever client asked for it.</p>
 
     <h2 id="use">9. Loading and using a model</h2>
     <p>The hub loads models and serves them, so clients do not ship code to load them.</p>
@@ -128,7 +128,7 @@
     <p>When a client names a preferred model, it SHOULD name one in a format the hub supports.</p>
 
     <h2 id="errors">11. Errors</h2>
-    <p>Errors use HTTP status codes with a body <code>{"error": {"code": "...", "message": "..."}}</code>. Codes include <code>not_registered</code>, <code>not_accepted</code>, <code>revoked</code>, <code>unknown_capability</code>, <code>model_not_found</code>, <code>unsupported_format</code>, <code>hash_mismatch</code> and <code>insufficient_memory</code>.</p>
+    <p>Errors use HTTP status codes with a body <code>{"error": {"code": "...", "message": "..."}}</code>. Codes include <code>not_registered</code>, <code>not_accepted</code>, <code>revoked</code>, <code>unknown_capability</code>, <code>model_not_found</code>, <code>unsupported_format</code>, <code>hash_mismatch</code>, <code>code_file_refused</code> and <code>insufficient_memory</code>.</p>
   </main>
   <footer>Model Hub Protocol, version 0.1. Licensed under Apache-2.0. <a href="https://github.com/modelhubprotocol/modelhubprotocol">Source on GitHub</a>.</footer>
 </body>

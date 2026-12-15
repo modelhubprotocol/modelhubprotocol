@@ -223,6 +223,14 @@ func TestDownloadRefusesCodeFiles(t *testing.T) {
 	if code != 400 || errCode(out) != "code_file_refused" {
 		t.Fatalf("pickle files must be refused: %d %v", code, out)
 	}
+	// There is no way to allow them: the former allow_code_files changes nothing.
+	code, out = h.do("POST", "/mhp/v1/models/download", tok, map[string]any{"source": "huggingface", "repo": "org/pickle", "capabilities": []string{"text.generate"}, "allow_code_files": true})
+	if code != 400 || errCode(out) != "code_file_refused" {
+		t.Fatalf("pickle files must be refused even when asked to allow them: %d %v", code, out)
+	}
+	if ms, _ := store.Models(); len(ms) != 0 {
+		t.Fatalf("nothing may reach the store: %v", ms)
+	}
 }
 
 func TestRunUnknownModel(t *testing.T) {
