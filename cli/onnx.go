@@ -48,8 +48,22 @@ func (e *onnxEngine) Available() error {
 	return nil
 }
 
+// disableOnnxTelemetry turns off ONNX Runtime's telemetry: its macOS release
+// builds carry Microsoft's 1DS client, which keeps a device id and sends events
+// to mobile.events.data.microsoft.com. ORT reads ORT_DISABLE_TELEMETRY when its
+// environment is created; set to 1, it never creates the uploader, sends an event
+// or stores a device id. mhp runs ORT in its own process, so it sets the
+// variable itself, before loading the library; with cgo, os.Setenv also sets the
+// C environment ORT reads.
+func disableOnnxTelemetry() error {
+	return os.Setenv("ORT_DISABLE_TELEMETRY", "1")
+}
+
 func (e *onnxEngine) init() error {
 	e.once.Do(func() {
+		if e.initErr = disableOnnxTelemetry(); e.initErr != nil {
+			return
+		}
 		ort.SetSharedLibraryPath(onnxLibPath())
 		e.initErr = ort.InitializeEnvironment()
 	})
