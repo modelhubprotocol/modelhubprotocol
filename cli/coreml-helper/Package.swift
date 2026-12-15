@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "mhp-coreml",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS("26.0")],
     dependencies: [
         .package(url: "https://github.com/FluidInference/FluidAudio.git", exact: "0.15.4"),
     ],
