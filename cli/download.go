@@ -1,15 +1,18 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -25,14 +28,33 @@ type DownloadRequest struct {
 	FilesSHA256  map[string]string `json:"files_sha256"`
 }
 
-// Download tracks one download's progress.
+// Download is a download's progress report, as clients see it.
 type Download struct {
 	ID      string `json:"id"`
 	ModelID string `json:"model_id"`
-	Status  string `json:"status"` // running, done, failed
+	Status  string `json:"status"` // running, done, failed, cancelled
 	Done    int64  `json:"bytes_done"`
 	Total   int64  `json:"bytes_total"`
 	Error   string `json:"error,omitempty"`
+}
+
+// Requester is a client that asked for a download, and when.
+type Requester struct {
+	ClientID string    `json:"client_id"`
+	At       time.Time `json:"at"`
+}
+
+// Job is a download as the hub keeps it, in downloads.json until the user
+// clears it, and as the control interface shows it.
+type Job struct {
+	Download
+	Request     DownloadRequest `json:"request"`
+	Files       []string        `json:"files"`
+	RequestedBy []Requester     `json:"requested_by"`
+	StartedAt   time.Time       `json:"started_at"`
+	EndedAt     *time.Time      `json:"ended_at,omitempty"`
+
+	cancel context.CancelFunc
 }
 
 // File types that can run code when loaded (pickle based); never downloaded.
@@ -51,17 +73,65 @@ type Downloader struct {
 	store *Store
 	hf    string // Hugging Face base URL; MHP_HF_ENDPOINT overrides it for tests
 	mu    sync.Mutex
-	jobs  map[string]*Download
+	jobs  map[string]*Job
 }
 
+// NewDownloader loads the downloads kept in the store. A download that was
+// running when the hub stopped is reported as failed.
 func NewDownloader(s *Store) *Downloader {
 	base := os.Getenv("MHP_HF_ENDPOINT")
 	if base == "" {
 		base = "https://huggingface.co"
 	}
-	return &Downloader{store: s, hf: strings.TrimRight(base, "/"), jobs: map[string]*Download{}}
+	d := &Downloader{store: s, hf: strings.TrimRight(base, "/"), jobs: map[string]*Job{}}
+	if b, err := os.ReadFile(d.path()); err == nil {
+		var jobs []*Job
+		if json.Unmarshal(b, &jobs) == nil {
+			changed := false
+			for _, j := range jobs {
+				if j.Status == "running" {
+					now := time.Now().UTC()
+					j.Status, j.Error, j.EndedAt = "failed", "the hub stopped during the download", &now
+					changed = true
+				}
+				d.jobs[j.ID] = j
+			}
+			if changed {
+				d.saveLocked()
+			}
+		}
+	}
+	return d
 }
 
+func (d *Downloader) path() string { return filepath.Join(d.store.home, "downloads.json") }
+
+// saveLocked writes every download to downloads.json; d.mu must be held.
+func (d *Downloader) saveLocked() {
+	b, _ := json.MarshalIndent(d.listLocked(), "", "  ")
+	tmp := d.path() + ".tmp"
+	if os.WriteFile(tmp, b, 0o600) == nil {
+		_ = os.Rename(tmp, d.path())
+	}
+}
+
+func (d *Downloader) listLocked() []Job {
+	out := make([]Job, 0, len(d.jobs))
+	for _, j := range d.jobs {
+		c := *j
+		c.cancel = nil
+		out = append(out, c)
+	}
+	sort.Slice(out, func(a, b int) bool {
+		if !out[a].StartedAt.Equal(out[b].StartedAt) {
+			return out[a].StartedAt.Before(out[b].StartedAt)
+		}
+		return out[a].ID < out[b].ID
+	})
+	return out
+}
+
+// Get is a download's progress report.
 func (d *Downloader) Get(id string) (*Download, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -69,12 +139,38 @@ func (d *Downloader) Get(id string) (*Download, bool) {
 	if !ok {
 		return nil, false
 	}
-	c := *j
+	c := j.Download
 	return &c, true
 }
 
-// Start checks the request and downloads in the background.
-func (d *Downloader) Start(r DownloadRequest) (*Download, *APIError) {
+// List is every download kept, oldest first.
+func (d *Downloader) List() []Job {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.listLocked()
+}
+
+// Running reports whether a download of the model is running.
+func (d *Downloader) Running(modelID string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.runningLocked(modelID) != nil
+}
+
+func (d *Downloader) runningLocked(modelID string) *Job {
+	for _, j := range d.jobs {
+		if j.ModelID == modelID && j.Status == "running" {
+			return j
+		}
+	}
+	return nil
+}
+
+// Start checks a client's request. A model already being downloaded gives that
+// download, with the client added to those who asked for it; a model already in
+// the store gives a download already done; otherwise the download starts in the
+// background.
+func (d *Downloader) Start(r DownloadRequest, clientID string) (*Download, *APIError) {
 	if r.Source != "huggingface" {
 		return nil, &APIError{400, "unsupported_source", "only source \"huggingface\" is supported"}
 	}
@@ -92,6 +188,20 @@ func (d *Downloader) Start(r DownloadRequest) (*Download, *APIError) {
 			return nil, &APIError{400, "unknown_capability", c}
 		}
 	}
+	id := ModelID(r.Repo, r.Revision)
+	asked := Requester{ClientID: clientID, At: time.Now().UTC()}
+
+	d.mu.Lock()
+	if j := d.runningLocked(id); j != nil {
+		j.RequestedBy = append(j.RequestedBy, asked)
+		j.Request.Capabilities = union(j.Request.Capabilities, r.Capabilities)
+		d.saveLocked()
+		c := j.Download
+		d.mu.Unlock()
+		return &c, nil
+	}
+	d.mu.Unlock()
+
 	files := r.Files
 	if len(files) == 0 {
 		var err error
@@ -107,25 +217,99 @@ func (d *Downloader) Start(r DownloadRequest) (*Download, *APIError) {
 			return nil, &APIError{400, "bad_request", "bad file name " + f}
 		}
 	}
-	id := ModelID(r.Repo, r.Revision)
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	// Another request may have started this model's download while the files were listed.
+	if j := d.runningLocked(id); j != nil {
+		j.RequestedBy = append(j.RequestedBy, asked)
+		j.Request.Capabilities = union(j.Request.Capabilities, r.Capabilities)
+		d.saveLocked()
+		c := j.Download
+		return &c, nil
+	}
+	j := &Job{Download: Download{ID: newToken()[:16], ModelID: id}, Request: r, Files: files,
+		RequestedBy: []Requester{asked}, StartedAt: asked.At}
 	// A model is downloaded once: when the store already holds this repo at this
 	// revision with every file asked for, nothing is fetched and the answer is a
 	// download that is already done.
 	if total, ok := d.stored(r, files); ok {
-		job := &Download{ID: newToken()[:16], ModelID: id, Status: "done", Done: total, Total: total}
-		d.mu.Lock()
-		d.jobs[job.ID] = job
-		d.mu.Unlock()
-		c := *job
+		j.Status, j.Done, j.Total, j.EndedAt = "done", total, total, &asked.At
+		d.jobs[j.ID] = j
+		d.saveLocked()
+		c := j.Download
 		return &c, nil
 	}
-	job := &Download{ID: newToken()[:16], ModelID: id, Status: "running"}
-	d.mu.Lock()
-	d.jobs[job.ID] = job
-	d.mu.Unlock()
-	go d.run(job, r, files)
-	c := *job
+	d.startLocked(j)
+	d.saveLocked()
+	c := j.Download
 	return &c, nil
+}
+
+// startLocked runs the job's download in the background; d.mu must be held.
+func (d *Downloader) startLocked(j *Job) {
+	ctx, cancel := context.WithCancel(context.Background())
+	j.Status, j.Done, j.Total, j.Error, j.EndedAt, j.cancel = "running", 0, 0, "", nil, cancel
+	d.jobs[j.ID] = j
+	go d.run(ctx, j)
+}
+
+// Cancel stops a running download; nothing of it stays in the store.
+func (d *Downloader) Cancel(id string) (*Job, *APIError) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	j, ok := d.jobs[id]
+	if !ok {
+		return nil, &APIError{404, "not_found", "no download with that id"}
+	}
+	if j.Status != "running" {
+		return nil, &APIError{409, "not_running", "only a running download can be cancelled"}
+	}
+	now := time.Now().UTC()
+	j.Status, j.EndedAt = "cancelled", &now
+	if j.cancel != nil {
+		j.cancel()
+	}
+	d.saveLocked()
+	c := *j
+	c.cancel = nil
+	return &c, nil
+}
+
+// Retry starts a failed or cancelled download again, under the same id.
+func (d *Downloader) Retry(id string) (*Job, *APIError) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	j, ok := d.jobs[id]
+	if !ok {
+		return nil, &APIError{404, "not_found", "no download with that id"}
+	}
+	if j.Status != "failed" && j.Status != "cancelled" {
+		return nil, &APIError{409, "not_retryable", "only a failed or cancelled download can be retried"}
+	}
+	if d.runningLocked(j.ModelID) != nil {
+		return nil, &APIError{409, "download_running", "this model is already being downloaded"}
+	}
+	d.startLocked(j)
+	d.saveLocked()
+	c := *j
+	c.cancel = nil
+	return &c, nil
+}
+
+// Clear removes every download that is not running, and returns how many.
+func (d *Downloader) Clear() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	n := 0
+	for id, j := range d.jobs {
+		if j.Status != "running" {
+			delete(d.jobs, id)
+			n++
+		}
+	}
+	d.saveLocked()
+	return n
 }
 
 func (d *Downloader) listFiles(repo, rev string) ([]string, error) {
@@ -153,10 +337,21 @@ func (d *Downloader) listFiles(repo, rev string) ([]string, error) {
 	return out, nil
 }
 
-func (d *Downloader) fail(job *Download, err error) {
+// finish ends a running job with status and err; a job the user cancelled keeps
+// its status.
+func (d *Downloader) finish(j *Job, status string, err error) {
 	d.mu.Lock()
-	job.Status, job.Error = "failed", err.Error()
-	d.mu.Unlock()
+	defer d.mu.Unlock()
+	if j.Status != "running" {
+		return
+	}
+	now := time.Now().UTC()
+	j.Status, j.EndedAt = status, &now
+	if err != nil {
+		j.Error = err.Error()
+	}
+	j.cancel = nil
+	d.saveLocked()
 }
 
 // stored reports whether the store holds r.Repo at r.Revision with every file in
@@ -189,53 +384,67 @@ func (d *Downloader) stored(r DownloadRequest, files []string) (int64, bool) {
 	return total, true
 }
 
-func (d *Downloader) run(job *Download, r DownloadRequest, files []string) {
-	dir := d.store.ModelDir(job.ModelID)
-	tmp := dir + ".partial"
-	_ = os.RemoveAll(tmp)
+func (d *Downloader) run(ctx context.Context, j *Job) {
+	d.mu.Lock()
+	r, files := j.Request, j.Files
+	d.mu.Unlock()
+	dir := d.store.ModelDir(j.ModelID)
+	// Each attempt writes to its own folder, so a cancelled attempt still
+	// cleaning up cannot meet the next one.
+	tmp := dir + ".partial-" + newToken()[:8]
+	defer os.RemoveAll(tmp)
 	sums := map[string]string{}
 	for _, f := range files {
 		u := fmt.Sprintf("%s/%s/resolve/%s/%s", d.hf, r.Repo, url.PathEscape(r.Revision), f)
 		dst := filepath.Join(tmp, f)
 		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
-			d.fail(job, err)
+			d.finish(j, "failed", err)
 			return
 		}
-		sum, err := d.fetch(job, u, dst)
+		sum, err := d.fetch(ctx, j, u, dst)
 		if err != nil {
-			d.fail(job, fmt.Errorf("%s: %w", f, err))
+			d.finish(j, "failed", fmt.Errorf("%s: %w", f, err))
 			return
 		}
 		if want, ok := r.FilesSHA256[f]; ok && !strings.EqualFold(want, sum) {
-			_ = os.RemoveAll(tmp)
-			d.fail(job, fmt.Errorf("hash_mismatch: %s", f))
+			d.finish(j, "failed", fmt.Errorf("hash_mismatch: %s", f))
 			return
 		}
 		sums[f] = sum
 	}
-	m := &Model{ID: job.ModelID, Source: r.Source, Repo: r.Repo, Revision: r.Revision, Capabilities: r.Capabilities, Files: files, SHA256: sums, AddedAt: time.Now().UTC()}
-	m.Format = detectFormat(tmp, files)
-	if m.Format == "" {
-		_ = os.RemoveAll(tmp)
-		d.fail(job, fmt.Errorf("unsupported_format: no gguf, onnx, mlx or coreml files found"))
+	format := detectFormat(tmp, files)
+	if format == "" {
+		d.finish(j, "failed", fmt.Errorf("unsupported_format: no gguf, onnx, mlx or coreml files found"))
 		return
 	}
+	// The capabilities of every client that joined the download while it ran.
+	d.mu.Lock()
+	if j.Status != "running" {
+		d.mu.Unlock()
+		return
+	}
+	caps := append([]string(nil), j.Request.Capabilities...)
+	d.mu.Unlock()
+	m := &Model{ID: j.ModelID, Source: r.Source, Repo: r.Repo, Revision: r.Revision, Format: format,
+		Capabilities: caps, Files: files, SHA256: sums, AddedAt: time.Now().UTC()}
 	_ = os.RemoveAll(dir)
 	if err := os.Rename(tmp, dir); err != nil {
-		d.fail(job, err)
+		d.finish(j, "failed", err)
 		return
 	}
 	if err := d.store.SaveModel(m); err != nil {
-		d.fail(job, err)
+		d.finish(j, "failed", err)
 		return
 	}
-	d.mu.Lock()
-	job.Status = "done"
-	d.mu.Unlock()
+	d.finish(j, "done", nil)
 }
 
-func (d *Downloader) fetch(job *Download, u, dst string) (string, error) {
-	resp, err := http.Get(u)
+func (d *Downloader) fetch(ctx context.Context, j *Job, u, dst string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -245,7 +454,7 @@ func (d *Downloader) fetch(job *Download, u, dst string) (string, error) {
 	}
 	if resp.ContentLength > 0 {
 		d.mu.Lock()
-		job.Total += resp.ContentLength
+		j.Total += resp.ContentLength
 		d.mu.Unlock()
 	}
 	f, err := os.Create(dst)
@@ -263,10 +472,10 @@ func (d *Downloader) fetch(job *Download, u, dst string) (string, error) {
 			}
 			h.Write(buf[:n])
 			d.mu.Lock()
-			job.Done += int64(n)
+			j.Done += int64(n)
 			d.mu.Unlock()
 		}
-		if rerr == io.EOF {
+		if errors.Is(rerr, io.EOF) {
 			break
 		}
 		if rerr != nil {
@@ -274,6 +483,17 @@ func (d *Downloader) fetch(job *Download, u, dst string) (string, error) {
 		}
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// union is a followed by the items of b not already in a.
+func union(a, b []string) []string {
+	out := append([]string(nil), a...)
+	for _, x := range b {
+		if !contains(out, x) {
+			out = append(out, x)
+		}
+	}
+	return out
 }
 
 // detectFormat names the engine a downloaded model needs.

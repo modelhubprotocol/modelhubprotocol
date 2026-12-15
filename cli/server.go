@@ -208,7 +208,7 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request, c *Client) {
 		writeErr(w, &APIError{400, "bad_request", err.Error()})
 		return
 	}
-	job, apiErr := s.dl.Start(in)
+	job, apiErr := s.dl.Start(in, c.ID)
 	if apiErr != nil {
 		writeErr(w, apiErr)
 		return

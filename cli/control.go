@@ -9,6 +9,9 @@ package main
 //   POST /control/v1/clients/{id}/accept|reject|revoke
 //   GET  /control/v1/events                      server-sent events; "client_registered"
 //                                                when a new client registers
+//   GET  /control/v1/downloads                   every download kept, oldest first
+//   POST /control/v1/downloads/{id}/cancel|retry
+//   POST /control/v1/downloads/clear             removes every download not running
 
 import (
 	"encoding/json"
@@ -76,7 +79,36 @@ func (s *Server) ControlHandler() http.Handler {
 	mux.HandleFunc("GET /control/v1/clients", s.controlClients)
 	mux.HandleFunc("POST /control/v1/clients/{id}/{action}", s.controlClientAction)
 	mux.HandleFunc("GET /control/v1/events", s.controlEvents)
+	mux.HandleFunc("GET /control/v1/downloads", s.controlDownloads)
+	mux.HandleFunc("POST /control/v1/downloads/clear", s.controlDownloadsClear)
+	mux.HandleFunc("POST /control/v1/downloads/{id}/{action}", s.controlDownloadAction)
 	return mux
+}
+
+func (s *Server) controlDownloads(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, map[string]any{"downloads": s.dl.List()})
+}
+
+func (s *Server) controlDownloadsClear(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, map[string]any{"cleared": s.dl.Clear()})
+}
+
+func (s *Server) controlDownloadAction(w http.ResponseWriter, r *http.Request) {
+	var j *Job
+	var apiErr *APIError
+	switch r.PathValue("action") {
+	case "cancel":
+		j, apiErr = s.dl.Cancel(r.PathValue("id"))
+	case "retry":
+		j, apiErr = s.dl.Retry(r.PathValue("id"))
+	default:
+		apiErr = &APIError{404, "not_found", "the actions are cancel and retry"}
+	}
+	if apiErr != nil {
+		writeErr(w, apiErr)
+		return
+	}
+	writeJSON(w, 200, j)
 }
 
 func (s *Server) controlClients(w http.ResponseWriter, r *http.Request) {

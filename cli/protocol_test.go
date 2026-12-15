@@ -22,6 +22,9 @@ import (
 type fakeHF struct {
 	files   map[string][]byte // "repo/file" -> content
 	fetches atomic.Int64      // file downloads served
+	// gate, when set, holds every file download until it is closed or the
+	// request is cancelled, so a test can act on a running download.
+	gate chan struct{}
 }
 
 func (f *fakeHF) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -42,6 +45,13 @@ func (f *fakeHF) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if len(parts) == 2 {
 		rest := strings.SplitN(parts[1], "/", 2)
 		if b, ok := f.files[parts[0]+"/"+rest[1]]; ok {
+			if f.gate != nil {
+				select {
+				case <-f.gate:
+				case <-r.Context().Done():
+					return
+				}
+			}
 			f.fetches.Add(1)
 			_, _ = w.Write(b)
 			return
