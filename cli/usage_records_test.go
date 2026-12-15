@@ -235,3 +235,54 @@ func TestNeedsNothingCouldServeAreRecorded(t *testing.T) {
 		t.Fatalf("needs on the loopback port: %d", code)
 	}
 }
+
+func TestDiskSpaceAttributableToEachApp(t *testing.T) {
+	h, store, c, _ := setupControl(t, &fakeHF{})
+	a := acceptedAs(t, h, store, "com.example.a")
+	b := acceptedAs(t, h, store, "com.example.b")
+	acceptedAs(t, h, store, "com.example.c") // uses nothing
+	storeTimedModel(t, store, "only-a", 1000)
+	storeTimedModel(t, store, "only-b", 300)
+	storeTimedModel(t, store, "shared", 5000)
+	storeTimedModel(t, store, "nobody", 70)
+	runFake(h, a, "only-a", "text.generate", nil, false)
+	runFake(h, b, "only-b", "text.generate", nil, false)
+	runFake(h, a, "shared", "text.generate", nil, false)
+	runFake(h, b, "shared", "text.generate", nil, false)
+	size := func(id string) float64 { return float64(sizeOnDisk(store.ModelDir(id))) }
+
+	_, out := c.do("GET", "/control/v1/disk", nil)
+	apps := out["apps"].([]any)
+	if len(apps) != 3 {
+		t.Fatalf("every client is listed: %v", apps)
+	}
+	want := []struct {
+		id     string
+		bytes  float64
+		models []string
+	}{{"com.example.a", size("only-a"), []string{"only-a"}}, {"com.example.b", size("only-b"), []string{"only-b"}}, {"com.example.c", 0, nil}}
+	for i, w := range want {
+		g := apps[i].(map[string]any)
+		ms := g["models"].([]any)
+		if g["client_id"] != w.id || g["bytes"] != w.bytes || len(ms) != len(w.models) {
+			t.Fatalf("app %d: %v, want %s %v bytes %v", i, g, w.id, w.bytes, w.models)
+		}
+		for j, m := range w.models {
+			if ms[j].(map[string]any)["id"] != m {
+				t.Fatalf("app %s models: %v", w.id, ms)
+			}
+		}
+	}
+	unused := out["unused"].(map[string]any)
+	if unused["bytes"] != size("nobody") || len(unused["models"].([]any)) != 1 {
+		t.Fatalf("the models no app uses: %v", unused)
+	}
+	// A shared model is attributed to no single app.
+	for _, ap := range apps {
+		for _, m := range ap.(map[string]any)["models"].([]any) {
+			if m.(map[string]any)["id"] == "shared" {
+				t.Fatalf("a model two apps use is not one app's: %v", ap)
+			}
+		}
+	}
+}

@@ -16,6 +16,8 @@ package main
 //                                                clients that asked for it or ran it
 //   DELETE /control/v1/models/{id}               delete a model and its usage records
 //   GET  /control/v1/needs                       needs nothing on this computer could serve
+//   GET  /control/v1/disk                        disk space of the models only each client
+//                                                uses, and of the models no client uses
 
 import (
 	"encoding/json"
@@ -91,7 +93,76 @@ func (s *Server) ControlHandler() http.Handler {
 	mux.HandleFunc("GET /control/v1/models", s.controlModels)
 	mux.HandleFunc("DELETE /control/v1/models/{id}", s.controlDeleteModel)
 	mux.HandleFunc("GET /control/v1/needs", s.controlNeeds)
+	mux.HandleFunc("GET /control/v1/disk", s.controlDisk)
 	return mux
+}
+
+// DiskModel is one model in a disk report.
+type DiskModel struct {
+	ID        string `json:"id"`
+	Repo      string `json:"repo"`
+	SizeBytes int64  `json:"size_bytes"`
+}
+
+// DiskShare is the disk space attributable to one client: the models only it
+// uses (asked for or ran).
+type DiskShare struct {
+	ClientID   string      `json:"client_id"`
+	ClientName string      `json:"client_name,omitempty"`
+	Bytes      int64       `json:"bytes"`
+	Models     []DiskModel `json:"models"`
+}
+
+func (s *Server) controlDisk(w http.ResponseWriter, r *http.Request) {
+	models, err := s.store.Models()
+	if err != nil {
+		writeErr(w, &APIError{500, "internal", err.Error()})
+		return
+	}
+	clients, err := s.store.Clients()
+	if err != nil {
+		writeErr(w, &APIError{500, "internal", err.Error()})
+		return
+	}
+	shares := map[string]*DiskShare{}
+	for _, c := range clients {
+		shares[c.ID] = &DiskShare{ClientID: c.ID, ClientName: c.Name, Models: []DiskModel{}}
+	}
+	unused := DiskShare{Models: []DiskModel{}}
+	for _, m := range models {
+		uses, err := s.store.Usage(m.ID)
+		if err != nil {
+			writeErr(w, &APIError{500, "internal", err.Error()})
+			return
+		}
+		dm := DiskModel{ID: m.ID, Repo: m.Repo, SizeBytes: sizeOnDisk(s.store.ModelDir(m.ID))}
+		switch len(uses) {
+		case 0:
+			unused.Bytes += dm.SizeBytes
+			unused.Models = append(unused.Models, dm)
+		case 1:
+			for id := range uses {
+				sh := shares[id]
+				if sh == nil {
+					sh = &DiskShare{ClientID: id, Models: []DiskModel{}}
+					shares[id] = sh
+				}
+				sh.Bytes += dm.SizeBytes
+				sh.Models = append(sh.Models, dm)
+			}
+		}
+	}
+	apps := make([]*DiskShare, 0, len(shares))
+	for _, sh := range shares {
+		apps = append(apps, sh)
+	}
+	sort.Slice(apps, func(i, j int) bool {
+		if apps[i].Bytes != apps[j].Bytes {
+			return apps[i].Bytes > apps[j].Bytes
+		}
+		return apps[i].ClientID < apps[j].ClientID
+	})
+	writeJSON(w, 200, map[string]any{"apps": apps, "unused": map[string]any{"bytes": unused.Bytes, "models": unused.Models}})
 }
 
 // NeedView is a need as the control interface shows it, with the client's name.
