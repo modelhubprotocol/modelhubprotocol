@@ -53,6 +53,7 @@ func (f *fakeHF) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 type hubT struct {
 	t   *testing.T
 	url string
+	srv *Server
 }
 
 func (h hubT) do(method, path, tok string, body any) (int, map[string]any) {
@@ -103,7 +104,7 @@ func setupHF(t *testing.T, fake *fakeHF) (hubT, *Store) {
 	srv := NewServer(store, "")
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
-	return hubT{t, ts.URL}, store
+	return hubT{t, ts.URL, srv}, store
 }
 
 func sum(b []byte) string { s := sha256.Sum256(b); return hex.EncodeToString(s[:]) }

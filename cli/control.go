@@ -1,0 +1,160 @@
+package main
+
+// The control interface: what the user does in a hub's own UI (an app that runs
+// the hub, such as ModelDock). It is served only on a unix socket that the hub
+// creates with mode 0600 (mhp serve --control-socket <path>), never on the
+// loopback port clients use, so a client cannot accept itself.
+//
+//   GET  /control/v1/clients                     every client, with its status
+//   POST /control/v1/clients/{id}/accept|reject|revoke
+//   GET  /control/v1/events                      server-sent events; "client_registered"
+//                                                when a new client registers
+
+import (
+	"encoding/json"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// ClientView is a client as the control interface shows it: never its token.
+type ClientView struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	Reason    string    `json:"reason,omitempty"`
+	Status    string    `json:"status"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+func viewClient(c *Client) ClientView {
+	return ClientView{ID: c.ID, Name: c.Name, Reason: c.Reason, Status: c.Status, CreatedAt: c.CreatedAt}
+}
+
+// events fans server-sent events out to every open /control/v1/events stream.
+type events struct {
+	mu   sync.Mutex
+	subs map[chan []byte]struct{}
+}
+
+func (e *events) subscribe() chan []byte {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.subs == nil {
+		e.subs = map[chan []byte]struct{}{}
+	}
+	ch := make(chan []byte, 64)
+	e.subs[ch] = struct{}{}
+	return ch
+}
+
+func (e *events) unsubscribe(ch chan []byte) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	delete(e.subs, ch)
+}
+
+// publish sends one event to every stream; a stream too slow to take it misses it.
+func (e *events) publish(name string, v any) {
+	b, _ := json.Marshal(v)
+	msg := []byte("event: " + name + "\ndata: " + string(b) + "\n\n")
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for ch := range e.subs {
+		select {
+		case ch <- msg:
+		default:
+		}
+	}
+}
+
+func (s *Server) ControlHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /control/v1/clients", s.controlClients)
+	mux.HandleFunc("POST /control/v1/clients/{id}/{action}", s.controlClientAction)
+	mux.HandleFunc("GET /control/v1/events", s.controlEvents)
+	return mux
+}
+
+func (s *Server) controlClients(w http.ResponseWriter, r *http.Request) {
+	cs, err := s.store.Clients()
+	if err != nil {
+		writeErr(w, &APIError{500, "internal", err.Error()})
+		return
+	}
+	out := make([]ClientView, 0, len(cs))
+	for _, c := range cs {
+		out = append(out, viewClient(c))
+	}
+	writeJSON(w, 200, map[string]any{"clients": out})
+}
+
+func (s *Server) controlClientAction(w http.ResponseWriter, r *http.Request) {
+	status, ok := map[string]string{"accept": "accepted", "reject": "rejected", "revoke": "revoked"}[r.PathValue("action")]
+	if !ok {
+		writeErr(w, &APIError{404, "not_found", "the actions are accept, reject and revoke"})
+		return
+	}
+	id := r.PathValue("id")
+	if err := s.store.SetStatus(id, status); err != nil {
+		writeErr(w, &APIError{404, "not_found", err.Error()})
+		return
+	}
+	c, err := s.store.Client(id)
+	if err != nil || c == nil {
+		writeErr(w, &APIError{500, "internal", "client vanished"})
+		return
+	}
+	writeJSON(w, 200, viewClient(c))
+}
+
+func (s *Server) controlEvents(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeErr(w, &APIError{500, "internal", "streaming unsupported"})
+		return
+	}
+	ch := s.events.subscribe()
+	defer s.events.unsubscribe(ch)
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.WriteHeader(200)
+	flusher.Flush()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case msg := <-ch:
+			if _, err := w.Write(msg); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
+	}
+}
+
+// listenControl creates the control socket at path with mode 0600, in a
+// directory it creates with mode 0700 when missing. A stale socket file left by
+// a hub that did not stop cleanly is replaced.
+func listenControl(path string) (net.Listener, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
+	}
+	if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSocket != 0 {
+		_ = os.Remove(path)
+	}
+	old := syscall.Umask(0o177)
+	ln, err := net.Listen("unix", path)
+	syscall.Umask(old)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		ln.Close()
+		return nil, err
+	}
+	return ln, nil
+}

@@ -27,10 +27,21 @@ go build -o mhp .
 ```
 ./mhp serve                 # 127.0.0.1:7777, data in ~/.modelhub (MHP_HOME overrides)
 ./mhp serve --parent-pid <pid>   # also stop when process <pid> exits (an app that runs the hub)
+./mhp serve --control-socket <path>   # also serve the user's controls on a unix socket, mode 0600
 ./mhp clients               # who asked to use the hub
 ./mhp accept <client-id>    # the user accepts a client
 ./mhp models                # models in the store
 ```
+
+## Control interface
+
+What the user does in a hub's own UI, served only on the unix socket given to `--control-socket` (mode 0600), never on 127.0.0.1:7777, so a client cannot accept itself:
+
+| Request | What it does |
+|---|---|
+| `GET /control/v1/clients` | every client and its status (never its token) |
+| `POST /control/v1/clients/{id}/accept`, `/reject`, `/revoke` | the user's decision on a client |
+| `GET /control/v1/events` | server-sent events: `client_registered` when a new client registers |
 
 ## Tests
 

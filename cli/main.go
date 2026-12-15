@@ -20,9 +20,12 @@ const Version = "0.1.0"
 const usage = `mhp: the Model Hub Protocol reference hub
 
 usage:
-  mhp serve [--port 7777] [--parent-pid <pid>]
+  mhp serve [--port 7777] [--parent-pid <pid>] [--control-socket <path>]
                                 run the hub on 127.0.0.1; with --parent-pid it
-                                stops when process <pid> exits (macOS)
+                                stops when process <pid> exits (macOS); with
+                                --control-socket it also serves the user's
+                                controls (accept, reject, revoke, the client
+                                list, events) on that unix socket, mode 0600
   mhp clients                   list registered clients
   mhp accept <client-id>        accept a client (the user's approval)
   mhp reject <client-id>        reject a client
@@ -47,8 +50,9 @@ func main() {
 		fs := flag.NewFlagSet("serve", flag.ExitOnError)
 		port := fs.Int("port", 7777, "port on 127.0.0.1")
 		parent := fs.Int("parent-pid", 0, "stop when the process with this pid exits (macOS)")
+		control := fs.String("control-socket", "", "also serve the user's controls on this unix socket (mode 0600)")
 		_ = fs.Parse(os.Args[2:])
-		serve(store, *port, *parent)
+		serve(store, *port, *parent, *control)
 	case "clients":
 		cs, err := store.Clients()
 		if err != nil {
@@ -84,8 +88,9 @@ func main() {
 }
 
 // serve runs the hub until SIGINT or SIGTERM, or until process parentPID exits
-// when it is not 0. Either way it stops every engine, then the server.
-func serve(store *Store, port, parentPID int) {
+// when it is not 0. Either way it stops every engine, then the servers. With a
+// controlSocket path it also serves the control interface there.
+func serve(store *Store, port, parentPID int, controlSocket string) {
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -96,12 +101,26 @@ func serve(store *Store, port, parentPID int) {
 		fatal(err)
 	}
 	hs := &http.Server{Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	var cs *http.Server
+	if controlSocket != "" {
+		cln, err := listenControl(controlSocket)
+		if err != nil {
+			fatal(fmt.Errorf("--control-socket %s: %w", controlSocket, err))
+		}
+		cs = &http.Server{Handler: srv.ControlHandler(), ReadHeaderTimeout: 10 * time.Second}
+		go func() { _ = cs.Serve(cln) }()
+	}
 	var once sync.Once
 	shutdown := func() {
 		once.Do(func() {
 			StopAll()
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
+			if cs != nil {
+				// Close, not Shutdown: open event streams never end on their own.
+				_ = cs.Close()
+				_ = os.Remove(controlSocket)
+			}
 			_ = hs.Shutdown(ctx)
 		})
 	}

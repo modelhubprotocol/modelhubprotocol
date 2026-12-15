@@ -42,9 +42,10 @@ func writeErr(w http.ResponseWriter, e *APIError) {
 }
 
 type Server struct {
-	store *Store
-	dl    *Downloader
-	url   string
+	store  *Store
+	dl     *Downloader
+	url    string
+	events events // for the control interface
 }
 
 func NewServer(s *Store, url string) *Server {
@@ -132,10 +133,13 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, &APIError{400, "bad_request", "id and name are required"})
 		return
 	}
-	c, err := s.store.Register(in.ID, in.Name, in.Reason)
+	c, created, err := s.store.Register(in.ID, in.Name, in.Reason)
 	if err != nil {
 		writeErr(w, &APIError{500, "internal", err.Error()})
 		return
+	}
+	if created {
+		s.events.publish("client_registered", viewClient(c))
 	}
 	writeJSON(w, 202, map[string]string{"status": c.Status, "token": c.Token})
 }

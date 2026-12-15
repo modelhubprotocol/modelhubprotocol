@@ -85,20 +85,32 @@ func (s *Store) saveClients(m map[string]*Client) error {
 	return os.Rename(tmp, s.clientsPath())
 }
 
-// Register adds a client as pending, or returns the existing record.
-func (s *Store) Register(id, name, reason string) (*Client, error) {
+// Register adds a client as pending, or returns the existing record; created
+// reports whether the client is new.
+func (s *Store) Register(id, name, reason string) (c *Client, created bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, err := s.loadClients()
+	if err != nil {
+		return nil, false, err
+	}
+	if c, ok := m[id]; ok {
+		return c, false, nil
+	}
+	c = &Client{ID: id, Name: name, Reason: reason, Status: "pending", Token: newToken(), CreatedAt: time.Now().UTC()}
+	m[id] = c
+	return c, true, s.saveClients(m)
+}
+
+// Client returns the client with this id, or nil.
+func (s *Store) Client(id string) (*Client, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	m, err := s.loadClients()
 	if err != nil {
 		return nil, err
 	}
-	if c, ok := m[id]; ok {
-		return c, nil
-	}
-	c := &Client{ID: id, Name: name, Reason: reason, Status: "pending", Token: newToken(), CreatedAt: time.Now().UTC()}
-	m[id] = c
-	return c, s.saveClients(m)
+	return m[id], nil
 }
 
 // ByToken finds the client a bearer token belongs to.
