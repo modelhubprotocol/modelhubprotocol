@@ -109,6 +109,17 @@ func (d *Downloader) Start(r DownloadRequest) (*Download, *APIError) {
 		}
 	}
 	id := ModelID(r.Repo, r.Revision)
+	// A model is downloaded once: when the store already holds this repo at this
+	// revision with every file asked for, nothing is fetched and the answer is a
+	// download that is already done.
+	if total, ok := d.stored(r, files); ok {
+		job := &Download{ID: newToken()[:16], ModelID: id, Status: "done", Done: total, Total: total}
+		d.mu.Lock()
+		d.jobs[job.ID] = job
+		d.mu.Unlock()
+		c := *job
+		return &c, nil
+	}
 	job := &Download{ID: newToken()[:16], ModelID: id, Status: "running"}
 	d.mu.Lock()
 	d.jobs[job.ID] = job
@@ -147,6 +158,36 @@ func (d *Downloader) fail(job *Download, err error) {
 	d.mu.Lock()
 	job.Status, job.Error = "failed", err.Error()
 	d.mu.Unlock()
+}
+
+// stored reports whether the store holds r.Repo at r.Revision with every file in
+// files on disk, each matching the hash the request gives for it, and the files'
+// total size.
+func (d *Downloader) stored(r DownloadRequest, files []string) (int64, bool) {
+	m, err := d.store.Model(ModelID(r.Repo, r.Revision))
+	if err != nil || m.Repo != r.Repo || m.Revision != r.Revision {
+		return 0, false
+	}
+	have := map[string]bool{}
+	for _, f := range m.Files {
+		have[f] = true
+	}
+	dir := d.store.ModelDir(m.ID)
+	var total int64
+	for _, f := range files {
+		if !have[f] {
+			return 0, false
+		}
+		st, err := os.Stat(filepath.Join(dir, f))
+		if err != nil || st.IsDir() {
+			return 0, false
+		}
+		if want, ok := r.FilesSHA256[f]; ok && !strings.EqualFold(want, m.SHA256[f]) {
+			return 0, false
+		}
+		total += st.Size()
+	}
+	return total, true
 }
 
 func (d *Downloader) run(job *Download, r DownloadRequest, files []string) {

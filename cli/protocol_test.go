@@ -14,11 +14,15 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
-type fakeHF struct{ files map[string][]byte } // "repo/file" -> content
+type fakeHF struct {
+	files   map[string][]byte // "repo/file" -> content
+	fetches atomic.Int64      // file downloads served
+}
 
 func (f *fakeHF) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p := r.URL.Path
@@ -38,6 +42,7 @@ func (f *fakeHF) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if len(parts) == 2 {
 		rest := strings.SplitN(parts[1], "/", 2)
 		if b, ok := f.files[parts[0]+"/"+rest[1]]; ok {
+			f.fetches.Add(1)
 			_, _ = w.Write(b)
 			return
 		}
@@ -82,7 +87,12 @@ func errCode(m map[string]any) string {
 
 func setup(t *testing.T, files map[string][]byte) (hubT, *Store) {
 	t.Helper()
-	hf := httptest.NewServer(&fakeHF{files: files})
+	return setupHF(t, &fakeHF{files: files})
+}
+
+func setupHF(t *testing.T, fake *fakeHF) (hubT, *Store) {
+	t.Helper()
+	hf := httptest.NewServer(fake)
 	t.Cleanup(hf.Close)
 	t.Setenv("MHP_HF_ENDPOINT", hf.URL)
 	t.Setenv("MHP_HOME", t.TempDir())
@@ -286,5 +296,57 @@ func TestRunStreamsServerSentEvents(t *testing.T) {
 	want := "event: piece\ndata: {\"text\":\"Hello\"}\n\nevent: piece\ndata: {\"text\":\" world\"}\n\nevent: done\ndata: {\"output\":{\"text\":\"Hello world\"}}\n\n"
 	if got != want {
 		t.Fatalf("events:\n%q\nwant:\n%q", got, want)
+	}
+}
+
+// Spec section 8: a model is downloaded once, whichever client asked for it.
+func TestDownloadOfAStoredModelFetchesNothing(t *testing.T) {
+	gguf := []byte("GGUF tiny")
+	fake := &fakeHF{files: map[string][]byte{"org/tiny-gguf/model.gguf": gguf, "org/tiny-gguf/README.md": []byte("readme")}}
+	h, store := setupHF(t, fake)
+	tok := accepted(t, h, store)
+	req := map[string]any{"source": "huggingface", "repo": "org/tiny-gguf", "revision": "main",
+		"capabilities": []string{"text.generate"}, "files": []string{"model.gguf"}}
+	_, job := h.do("POST", "/mhp/v1/models/download", tok, req)
+	if d := waitDownload(h, tok, job["id"].(string)); d["status"] != "done" {
+		t.Fatalf("first download: %v", d)
+	}
+	if n := fake.fetches.Load(); n != 1 {
+		t.Fatalf("first download fetched %d files, want 1", n)
+	}
+
+	// The same files again, then with the right hash: nothing is fetched and the
+	// answer is a download already done.
+	req["files_sha256"] = map[string]string{"model.gguf": sum(gguf)}
+	for _, r := range []map[string]any{{"source": "huggingface", "repo": "org/tiny-gguf", "revision": "main",
+		"capabilities": []string{"text.generate"}, "files": []string{"model.gguf"}}, req} {
+		code, again := h.do("POST", "/mhp/v1/models/download", tok, r)
+		if code != 202 || again["status"] != "done" || again["model_id"] != "org--tiny-gguf@main" ||
+			again["bytes_done"] != float64(len(gguf)) || again["bytes_total"] != float64(len(gguf)) {
+			t.Fatalf("download of a stored model: %d %v", code, again)
+		}
+		if _, d := h.do("GET", "/mhp/v1/downloads/"+again["id"].(string), tok, nil); d["status"] != "done" {
+			t.Fatalf("its progress report: %v", d)
+		}
+	}
+	if n := fake.fetches.Load(); n != 1 {
+		t.Fatalf("asking again fetched %d files in all, want 1", n)
+	}
+
+	// A file the store does not hold, and a hash that differs from the stored
+	// file, are downloaded as before.
+	req["files"] = []string{"model.gguf", "README.md"}
+	delete(req, "files_sha256")
+	_, job = h.do("POST", "/mhp/v1/models/download", tok, req)
+	if d := waitDownload(h, tok, job["id"].(string)); d["status"] != "done" {
+		t.Fatalf("download with a new file: %v", d)
+	}
+	if n := fake.fetches.Load(); n != 3 {
+		t.Fatalf("a new file in the request must download the model: %d fetches, want 3", n)
+	}
+	req["files_sha256"] = map[string]string{"model.gguf": strings.Repeat("0", 64)}
+	_, job = h.do("POST", "/mhp/v1/models/download", tok, req)
+	if d := waitDownload(h, tok, job["id"].(string)); d["status"] != "failed" || !strings.Contains(fmt.Sprint(d["error"]), "hash_mismatch") {
+		t.Fatalf("a hash that differs from the stored file must be checked by downloading: %v", d)
 	}
 }
