@@ -12,13 +12,18 @@ package main
 //   GET  /control/v1/downloads                   every download kept, oldest first
 //   POST /control/v1/downloads/{id}/cancel|retry
 //   POST /control/v1/downloads/clear             removes every download not running
+//   GET  /control/v1/models                      every model, its size on disk and the
+//                                                clients that asked for it or ran it
+//   DELETE /control/v1/models/{id}               delete a model and its usage records
 
 import (
 	"encoding/json"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"syscall"
 	"time"
@@ -82,7 +87,87 @@ func (s *Server) ControlHandler() http.Handler {
 	mux.HandleFunc("GET /control/v1/downloads", s.controlDownloads)
 	mux.HandleFunc("POST /control/v1/downloads/clear", s.controlDownloadsClear)
 	mux.HandleFunc("POST /control/v1/downloads/{id}/{action}", s.controlDownloadAction)
+	mux.HandleFunc("GET /control/v1/models", s.controlModels)
+	mux.HandleFunc("DELETE /control/v1/models/{id}", s.controlDeleteModel)
 	return mux
+}
+
+// ModelView is a model as the control interface shows it.
+type ModelView struct {
+	*Model
+	SizeBytes int64     `json:"size_bytes"`
+	UsedBy    []UseView `json:"used_by"` // empty when no client asked for or ran it
+}
+
+// UseView is one client's use of a model.
+type UseView struct {
+	ClientID     string `json:"client_id"`
+	ClientName   string `json:"client_name,omitempty"`
+	ClientStatus string `json:"client_status,omitempty"`
+	*Use
+}
+
+// sizeOnDisk is the total size of the regular files under dir.
+func sizeOnDisk(dir string) int64 {
+	var n int64
+	_ = filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+		if err == nil && d.Type().IsRegular() {
+			if fi, err := d.Info(); err == nil {
+				n += fi.Size()
+			}
+		}
+		return nil
+	})
+	return n
+}
+
+func (s *Server) controlModels(w http.ResponseWriter, r *http.Request) {
+	models, err := s.store.Models()
+	if err != nil {
+		writeErr(w, &APIError{500, "internal", err.Error()})
+		return
+	}
+	out := make([]ModelView, 0, len(models))
+	for _, m := range models {
+		uses, err := s.store.Usage(m.ID)
+		if err != nil {
+			writeErr(w, &APIError{500, "internal", err.Error()})
+			return
+		}
+		v := ModelView{Model: m, SizeBytes: sizeOnDisk(s.store.ModelDir(m.ID)), UsedBy: []UseView{}}
+		for id, use := range uses {
+			uv := UseView{ClientID: id, Use: use}
+			if c, _ := s.store.Client(id); c != nil {
+				uv.ClientName, uv.ClientStatus = c.Name, c.Status
+			}
+			v.UsedBy = append(v.UsedBy, uv)
+		}
+		sort.Slice(v.UsedBy, func(a, b int) bool { return v.UsedBy[a].ClientID < v.UsedBy[b].ClientID })
+		out = append(out, v)
+	}
+	writeJSON(w, 200, map[string]any{"models": out})
+}
+
+func (s *Server) controlDeleteModel(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, err := s.store.Model(id); err != nil {
+		writeErr(w, &APIError{404, "model_not_found", id})
+		return
+	}
+	if s.dl.Running(id) {
+		writeErr(w, &APIError{409, "download_running", "cancel the model's download first"})
+		return
+	}
+	Unload(id)
+	if err := os.RemoveAll(s.store.ModelDir(id)); err != nil {
+		writeErr(w, &APIError{500, "internal", err.Error()})
+		return
+	}
+	if err := s.store.DeleteUsage(id); err != nil {
+		writeErr(w, &APIError{500, "internal", err.Error()})
+		return
+	}
+	writeJSON(w, 200, map[string]string{"deleted": id})
 }
 
 func (s *Server) controlDownloads(w http.ResponseWriter, r *http.Request) {

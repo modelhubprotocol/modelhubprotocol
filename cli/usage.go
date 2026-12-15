@@ -104,6 +104,21 @@ func (s *Store) Usage(modelID string) (map[string]*Use, error) {
 	return u[modelID], nil
 }
 
+// DeleteUsage forgets every use of a model, when the model is deleted.
+func (s *Store) DeleteUsage(modelID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u, err := s.loadUsage()
+	if err != nil {
+		return err
+	}
+	if _, ok := u[modelID]; !ok {
+		return nil
+	}
+	delete(u, modelID)
+	return s.saveUsage(u)
+}
+
 // AddCapabilities adds capabilities to a stored model, so clients that ask for
 // any of them are offered it. It does nothing for a model not in the store.
 func (s *Store) AddCapabilities(modelID string, caps []string) error {

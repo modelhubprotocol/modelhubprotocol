@@ -213,6 +213,35 @@ func (e *ggufEngine) RunStream(m *Model, dir, capability string, input map[strin
 	return map[string]any{"text": all.String()}, sc.Err()
 }
 
+// Unload stops any engine process that has the model loaded, before the model
+// is deleted.
+func Unload(modelID string) {
+	if e, ok := engines["mlx"].(*mlxEngine); ok {
+		e.mu.Lock()
+		if w, ok := e.workers[modelID]; ok {
+			_ = w.cmd.Process.Kill()
+			delete(e.workers, modelID)
+		}
+		e.mu.Unlock()
+	}
+	if e, ok := engines["coreml"].(*coremlEngine); ok {
+		e.mu.Lock()
+		if w, ok := e.workers[modelID]; ok {
+			_ = w.cmd.Process.Kill()
+			delete(e.workers, modelID)
+		}
+		e.mu.Unlock()
+	}
+	if e, ok := engines["gguf"].(*ggufEngine); ok {
+		e.mu.Lock()
+		if s, ok := e.servers[modelID]; ok {
+			_ = s.cmd.Process.Kill()
+			delete(e.servers, modelID)
+		}
+		e.mu.Unlock()
+	}
+}
+
 // StopAll stops engine processes when the hub exits.
 func StopAll() {
 	if e, ok := engines["mlx"].(*mlxEngine); ok {
