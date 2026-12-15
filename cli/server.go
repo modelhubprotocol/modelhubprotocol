@@ -242,17 +242,21 @@ func (s *Server) runModel(c *Client, id, capability string, input map[string]any
 	if err != nil {
 		return nil, &APIError{404, "model_not_found", id}
 	}
+	failed := func(e *APIError) (map[string]any, *APIError) {
+		_ = s.store.RecordFailure(id, c.ID, capability, e)
+		return nil, e
+	}
 	if apiErr := cannotRun(m, capability); apiErr != nil {
-		return nil, apiErr
+		return failed(apiErr)
 	}
 	e, ok := engines[m.Format]
 	if !ok || e.Available() != nil {
-		return nil, &APIError{400, "unsupported_format", m.Format}
+		return failed(&APIError{400, "unsupported_format", m.Format})
 	}
 	t0 := time.Now()
 	out, err := e.Run(m, s.store.ModelDir(id), capability, input)
 	if err != nil {
-		return nil, &APIError{500, "run_failed", err.Error()}
+		return failed(&APIError{500, "run_failed", err.Error()})
 	}
 	_ = s.store.RecordRun(id, c.ID, capability, time.Since(t0))
 	return out, nil
@@ -290,12 +294,15 @@ func (s *Server) runStream(w http.ResponseWriter, c *Client, id, capability stri
 		return
 	}
 	if apiErr := cannotRun(m, capability); apiErr != nil {
+		_ = s.store.RecordFailure(id, c.ID, capability, apiErr)
 		writeErr(w, apiErr)
 		return
 	}
 	e, ok := engines[m.Format]
 	if !ok || e.Available() != nil {
-		writeErr(w, &APIError{400, "unsupported_format", m.Format})
+		apiErr := &APIError{400, "unsupported_format", m.Format}
+		_ = s.store.RecordFailure(id, c.ID, capability, apiErr)
+		writeErr(w, apiErr)
 		return
 	}
 	flusher, _ := w.(http.Flusher)
@@ -317,6 +324,7 @@ func (s *Server) runStream(w http.ResponseWriter, c *Client, id, capability stri
 		out, err = e.Run(m, s.store.ModelDir(id), capability, input)
 	}
 	if err != nil {
+		_ = s.store.RecordFailure(id, c.ID, capability, &APIError{500, "run_failed", err.Error()})
 		send("error", map[string]any{"error": map[string]string{"code": "run_failed", "message": err.Error()}})
 		return
 	}

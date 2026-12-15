@@ -95,10 +95,11 @@ func TestUsageRecordsEveryRequestAndRun(t *testing.T) {
 		use.FirstUsed == nil || use.LastUsed.Before(*use.FirstUsed) {
 		t.Fatalf("runs must be recorded: %+v", u)
 	}
-	// A failed run is not a use.
+	// A failed run is not a use; it is recorded as a failure.
 	h.do("POST", "/mhp/v1/models/org--fake@main/run", b, map[string]any{"capability": "speech.transcribe", "input": map[string]any{}})
-	if u, _ = store.Usage("org--fake@main"); u["com.example.b"] != nil {
-		t.Fatalf("a refused run must not be recorded: %+v", u["com.example.b"])
+	u, _ = store.Usage("org--fake@main")
+	if ub := u["com.example.b"]; ub == nil || ub.FirstUsed != nil || len(ub.UsedCapabilities) != 0 || ub.Failures == nil || ub.Failures.Count != 1 {
+		t.Fatalf("a refused run must be a failure, not a use: %+v", ub)
 	}
 }
 

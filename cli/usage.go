@@ -22,7 +22,25 @@ type Use struct {
 	LastUsed         *time.Time `json:"last_used,omitempty"`
 	// Runs by capability: how many succeeded and the time they took.
 	Runs map[string]*RunStats `json:"runs"`
+	// Failed runs: how many, and the last ones' errors.
+	Failures *Failures `json:"failures,omitempty"`
 }
+
+// Failures counts a client's failed runs of a model and keeps the last errors.
+type Failures struct {
+	Count  int        `json:"count"`
+	Errors []RunError `json:"errors"` // the last maxRunErrors, oldest first
+}
+
+// RunError is one failed run.
+type RunError struct {
+	Capability string    `json:"capability"`
+	Code       string    `json:"code"`
+	Message    string    `json:"message"`
+	At         time.Time `json:"at"`
+}
+
+const maxRunErrors = 20
 
 // RunStats counts a client's successful runs of a model with one capability.
 type RunStats struct {
@@ -121,6 +139,20 @@ func (s *Store) Usage(modelID string) (map[string]*Use, error) {
 		return map[string]*Use{}, nil
 	}
 	return u[modelID], nil
+}
+
+// RecordFailure records that a client's run of a model failed, and why.
+func (s *Store) RecordFailure(modelID, clientID, capability string, e *APIError) error {
+	return s.updateUse(modelID, clientID, func(use *Use, now time.Time) {
+		if use.Failures == nil {
+			use.Failures = &Failures{Errors: []RunError{}}
+		}
+		use.Failures.Count++
+		use.Failures.Errors = append(use.Failures.Errors, RunError{Capability: capability, Code: e.Code, Message: e.Message, At: now})
+		if n := len(use.Failures.Errors); n > maxRunErrors {
+			use.Failures.Errors = use.Failures.Errors[n-maxRunErrors:]
+		}
+	})
 }
 
 // DeleteUsage forgets every use of a model, when the model is deleted.
