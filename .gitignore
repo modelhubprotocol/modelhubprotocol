@@ -1,3 +1,4 @@
 .venv-mlx/
 cli/mhp
 cli/coreml-helper/.build/
+cli/mlx-helper/.build/

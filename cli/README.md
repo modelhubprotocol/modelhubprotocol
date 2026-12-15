@@ -8,6 +8,7 @@ A command-line hub that implements the [Model Hub Protocol](https://modelhubprot
 cd cli
 go build -o mhp .
 (cd coreml-helper && swift build -c release)   # Core ML engine
+(cd mlx-helper && swift build -c release)      # MLX engine
 ```
 
 ## Engines, one per model format
@@ -16,7 +17,7 @@ go build -o mhp .
 |---|---|---|
 | GGUF | llama.cpp's `llama-server` | `brew install llama.cpp` |
 | ONNX | ONNX Runtime | `brew install onnxruntime` |
-| MLX | a Python worker using mlx-lm and mlx-vlm | a Python with `mlx`, `mlx-lm`, `mlx-vlm` (`.venv-mlx` next to `cli/`, or `MHP_MLX_PYTHON`) |
+| MLX | `mhp-mlx`, a Swift helper using mlx-swift-lm 3.33.0 (text.generate, vision.describe, vision.ground) | `mlx-helper` built (or `MHP_MLX_HELPER`); building it needs Xcode's Metal Toolchain |
 | Core ML | `mhp-coreml`, a Swift helper using FluidAudio | `coreml-helper` built (or `MHP_COREML_HELPER`) |
 
 `GET /mhp/v1/hub` lists the formats whose engine is installed.

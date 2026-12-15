@@ -2,7 +2,6 @@ package main
 
 import (
 	"bufio"
-	_ "embed"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,10 +12,7 @@ import (
 	"sync"
 )
 
-// ---- MLX, through a Python worker using mlx-lm and mlx-vlm ----
-
-//go:embed mlx_worker.py
-var mlxWorkerSource []byte
+// ---- MLX, through mhp-mlx, a Swift helper on mlx-swift-lm ----
 
 type mlxEngine struct {
 	mu      sync.Mutex
@@ -35,15 +31,14 @@ func init() { registerEngine(&mlxEngine{workers: map[string]*mlxWorker{}}) }
 
 func (e *mlxEngine) Format() string { return "mlx" }
 
-// mlxPython is the Python that has mlx, mlx-lm and mlx-vlm installed.
-// MHP_MLX_PYTHON overrides it; otherwise .venv-mlx next to the repo's cli/ directory.
-func mlxPython() string {
-	if p := os.Getenv("MHP_MLX_PYTHON"); p != "" {
+// mlxHelper is the built Swift helper. MHP_MLX_HELPER overrides it;
+// otherwise cli/mlx-helper/.build/release/mhp-mlx next to the mhp binary.
+func mlxHelper() string {
+	if p := os.Getenv("MHP_MLX_HELPER"); p != "" {
 		return p
 	}
-	exe, err := os.Executable()
-	if err == nil {
-		p := filepath.Join(filepath.Dir(filepath.Dir(exe)), ".venv-mlx", "bin", "python")
+	if exe, err := os.Executable(); err == nil {
+		p := filepath.Join(filepath.Dir(exe), "mlx-helper", ".build", "release", "mhp-mlx")
 		if _, err := os.Stat(p); err == nil {
 			return p
 		}
@@ -52,9 +47,8 @@ func mlxPython() string {
 }
 
 func (e *mlxEngine) Available() error {
-	py := mlxPython()
-	if py == "" {
-		return fmt.Errorf("no Python with MLX found (set MHP_MLX_PYTHON)")
+	if mlxHelper() == "" {
+		return fmt.Errorf("mhp-mlx not found (build mlx-helper or set MHP_MLX_HELPER)")
 	}
 	return nil
 }
@@ -65,17 +59,13 @@ func (e *mlxEngine) worker(m *Model, dir string) (*mlxWorker, error) {
 	if w, ok := e.workers[m.ID]; ok && !w.dead {
 		return w, nil
 	}
-	script := filepath.Join(os.TempDir(), "mhp_mlx_worker.py")
-	if err := os.WriteFile(script, mlxWorkerSource, 0o600); err != nil {
-		return nil, err
-	}
 	kind := "lm"
 	for _, c := range m.Capabilities {
 		if strings.HasPrefix(c, "vision.") {
 			kind = "vlm"
 		}
 	}
-	cmd := exec.Command(mlxPython(), script, dir, kind)
+	cmd := exec.Command(mlxHelper(), dir, kind)
 	in, _ := cmd.StdinPipe()
 	outPipe, _ := cmd.StdoutPipe()
 	cmd.Stderr = os.Stderr
@@ -86,7 +76,7 @@ func (e *mlxEngine) worker(m *Model, dir string) (*mlxWorker, error) {
 	line, err := w.out.ReadBytes('\n')
 	if err != nil || !strings.Contains(string(line), `"ready"`) {
 		_ = cmd.Process.Kill()
-		return nil, fmt.Errorf("MLX worker did not start: %v %s", err, line)
+		return nil, fmt.Errorf("mhp-mlx did not start: %v %s", err, line)
 	}
 	e.workers[m.ID] = w
 	return w, nil
