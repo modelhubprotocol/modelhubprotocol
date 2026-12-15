@@ -99,7 +99,7 @@
   }
 }</code></pre>
     <p>In this example the client sends a screenshot and asks where an item is; a case passes if the point the model returns falls inside the expected box.</p>
-    <p>The response lists each case's score, whether it passed, and the time it took. A client MAY skip testing and go straight to downloading the model it prefers. The hub SHOULD remember results per client, suite and model so the same test is not run twice.</p>
+    <p>The response lists each case's score, whether it passed, and the time it took. A client MAY skip testing and go straight to downloading the model it prefers. The hub SHOULD remember results per client, suite and model so the same test is not run twice. A hub that does answers a repeated test from what it remembers, with <code>"cached": true</code> and the time the test ran in <code>tested_at</code>; a result just run has <code>"cached": false</code>. A suite is the same test when its whole content is the same. A result in which a case could not run is not remembered, since it says nothing about the model's fit.</p>
 
     <h2 id="download">8. Downloading</h2>
 <pre><code>POST /mhp/v1/models/download

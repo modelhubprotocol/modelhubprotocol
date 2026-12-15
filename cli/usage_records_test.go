@@ -134,3 +134,63 @@ func TestUsageRecordsFailedRunsAndTheirErrors(t *testing.T) {
 		t.Fatalf("a failed streamed run: %+v", u["com.example.a"])
 	}
 }
+
+// Spec section 7: the hub remembers results per client, suite and model, so
+// the same test is not run twice.
+func TestFitTestResultsAreRemembered(t *testing.T) {
+	h, store := setupHF(t, &fakeHF{})
+	a := acceptedAs(t, h, store, "com.example.a")
+	b := acceptedAs(t, h, store, "com.example.b")
+	storeTimedModel(t, store, "timed", 10)
+	storeTimedModel(t, store, "timed2", 10)
+	suite := func(ratio float64) map[string]any {
+		return map[string]any{"suite": map[string]any{"name": "says-ok-v1", "capability": "text.generate", "pass_ratio": ratio,
+			"cases": []any{map[string]any{"input": map[string]any{"prompt": "hi"}, "expect": map[string]any{"type": "contains", "reference": "ok"}}}}}
+	}
+	runs := func(model, client string) int {
+		u, _ := store.Usage(model)
+		if u[client] == nil || u[client].Runs["text.generate"] == nil {
+			return 0
+		}
+		return u[client].Runs["text.generate"].Count
+	}
+	test := func(tok, model string, body map[string]any) map[string]any {
+		code, out := h.do("POST", "/mhp/v1/models/"+model+"/test", tok, body)
+		if code != 200 {
+			t.Fatalf("test: %d %v", code, out)
+		}
+		return out
+	}
+
+	first := test(a, "timed", suite(1))
+	if first["passed"] != true || first["cached"] != false || first["tested_at"] == nil || runs("timed", "com.example.a") != 1 {
+		t.Fatalf("first test: %v, runs %d", first, runs("timed", "com.example.a"))
+	}
+	again := test(a, "timed", suite(1))
+	if again["cached"] != true || again["tested_at"] != first["tested_at"] || again["passed"] != true || again["pass_ratio"] != first["pass_ratio"] ||
+		len(again["cases"].([]any)) != 1 || runs("timed", "com.example.a") != 1 {
+		t.Fatalf("the same test must be answered from what the hub remembers: %v, runs %d", again, runs("timed", "com.example.a"))
+	}
+	// Another suite (any change to its content), another client or another model runs.
+	if out := test(a, "timed", suite(0.5)); out["cached"] != false || runs("timed", "com.example.a") != 2 {
+		t.Fatalf("a changed suite must run: %v", out)
+	}
+	if out := test(b, "timed", suite(1)); out["cached"] != false || runs("timed", "com.example.b") != 1 {
+		t.Fatalf("another client's test must run: %v", out)
+	}
+	if out := test(a, "timed2", suite(1)); out["cached"] != false || runs("timed2", "com.example.a") != 1 {
+		t.Fatalf("a test on another model must run: %v", out)
+	}
+	u, _ := store.Usage("timed")
+	if fts := u["com.example.a"].FitTests; len(fts) != 2 {
+		t.Fatalf("A's remembered fit tests on the model: %v", fts)
+	}
+
+	// A case that could not run says nothing about the fit: it is not remembered.
+	broken := suite(1)
+	broken["suite"].(map[string]any)["cases"] = []any{map[string]any{"input": map[string]any{"fail": "engine crashed"}, "expect": map[string]any{"type": "contains", "reference": "ok"}}}
+	test(b, "timed", broken)
+	if out := test(b, "timed", broken); out["cached"] != false {
+		t.Fatalf("a test whose case could not run must run again: %v", out)
+	}
+}

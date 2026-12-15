@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -360,6 +362,24 @@ func (s *Server) test(w http.ResponseWriter, r *http.Request, c *Client) {
 		writeErr(w, &APIError{400, "bad_request", "a suite with cases is required"})
 		return
 	}
+	// The hub remembers results per client, suite (its whole content) and model,
+	// so the same test is not run twice.
+	id := r.PathValue("id")
+	suiteJSON, _ := json.Marshal(in.Suite)
+	sum := sha256.Sum256(suiteJSON)
+	suiteSHA := hex.EncodeToString(sum[:])
+	_, modelErr := s.store.Model(id)
+	if modelErr == nil {
+		if ft, err := s.store.FitTestResult(id, c.ID, suiteSHA); err == nil && ft != nil {
+			out := map[string]any{}
+			for k, v := range ft.Result {
+				out[k] = v
+			}
+			out["cached"], out["tested_at"] = true, ft.TestedAt
+			writeJSON(w, 200, out)
+			return
+		}
+	}
 	type result struct {
 		Index  int     `json:"index"`
 		Score  float64 `json:"score"`
@@ -368,13 +388,14 @@ func (s *Server) test(w http.ResponseWriter, r *http.Request, c *Client) {
 		Error  string  `json:"error,omitempty"`
 	}
 	var results []result
-	passed := 0
+	passed, ranAll := 0, true
 	for i, tc := range in.Suite.Cases {
 		t0 := time.Now()
 		out, apiErr := s.runModel(c, r.PathValue("id"), in.Suite.Capability, tc.Input)
 		res := result{Index: i, Millis: time.Since(t0).Milliseconds()}
 		if apiErr != nil {
 			res.Error = apiErr.Code + ": " + apiErr.Message
+			ranAll = false
 		} else {
 			res.Score, res.Passed = score(tc.Expect, out)
 		}
@@ -388,7 +409,19 @@ func (s *Server) test(w http.ResponseWriter, r *http.Request, c *Client) {
 	if need == 0 {
 		need = 1
 	}
-	writeJSON(w, 200, map[string]any{"suite": in.Suite.Name, "passed": ratio >= need, "pass_ratio": ratio, "cases": results})
+	out := map[string]any{"suite": in.Suite.Name, "passed": ratio >= need, "pass_ratio": ratio, "cases": results}
+	testedAt := time.Now().UTC()
+	// A result is remembered only when every case ran: a case that could not run
+	// says nothing about the model's fit, so the client can test again.
+	if modelErr == nil && ranAll {
+		// Kept as JSON values, so a remembered result reads back as it was sent.
+		var kept map[string]any
+		b, _ := json.Marshal(out)
+		_ = json.Unmarshal(b, &kept)
+		_ = s.store.RecordFitTest(id, c.ID, suiteSHA, &FitTest{Suite: in.Suite.Name, Passed: ratio >= need, PassRatio: ratio, TestedAt: testedAt, Result: kept})
+	}
+	out["cached"], out["tested_at"] = false, testedAt
+	writeJSON(w, 200, out)
 }
 
 // score applies one expectation to a model's output.

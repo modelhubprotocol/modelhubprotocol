@@ -24,6 +24,18 @@ type Use struct {
 	Runs map[string]*RunStats `json:"runs"`
 	// Failed runs: how many, and the last ones' errors.
 	Failures *Failures `json:"failures,omitempty"`
+	// Fit tests the client ran on the model, by the SHA-256 of the suite.
+	FitTests map[string]*FitTest `json:"fit_tests,omitempty"`
+}
+
+// FitTest is a fit test's result as the hub remembers it, so the same test is
+// not run twice.
+type FitTest struct {
+	Suite     string         `json:"suite"`
+	Passed    bool           `json:"passed"`
+	PassRatio float64        `json:"pass_ratio"`
+	TestedAt  time.Time      `json:"tested_at"`
+	Result    map[string]any `json:"result"` // the response as first given
 }
 
 // Failures counts a client's failed runs of a model and keeps the last errors.
@@ -152,6 +164,30 @@ func (s *Store) RecordFailure(modelID, clientID, capability string, e *APIError)
 		if n := len(use.Failures.Errors); n > maxRunErrors {
 			use.Failures.Errors = use.Failures.Errors[n-maxRunErrors:]
 		}
+	})
+}
+
+// FitTestResult is the remembered result of a client's suite on a model, or nil.
+func (s *Store) FitTestResult(modelID, clientID, suiteSHA string) (*FitTest, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u, err := s.loadUsage()
+	if err != nil {
+		return nil, err
+	}
+	if use := u[modelID][clientID]; use != nil && use.FitTests != nil {
+		return use.FitTests[suiteSHA], nil
+	}
+	return nil, nil
+}
+
+// RecordFitTest remembers a client's suite result on a model.
+func (s *Store) RecordFitTest(modelID, clientID, suiteSHA string, ft *FitTest) error {
+	return s.updateUse(modelID, clientID, func(use *Use, now time.Time) {
+		if use.FitTests == nil {
+			use.FitTests = map[string]*FitTest{}
+		}
+		use.FitTests[suiteSHA] = ft
 	})
 }
 
