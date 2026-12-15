@@ -23,11 +23,12 @@ func mlxRequest(repo string, caps ...string) map[string]any {
 		"capabilities": caps, "files": []string{"config.json", "model.safetensors"}}
 }
 
-// Spec sections 6 and 8: what a model can do comes from its own files. This
-// replays the case found on 2026-12-15: app B asked a text-only MLX model
-// (Qwen2.5, model_type qwen2) for vision.describe, the hub took B's word for
-// it, loaded the model as a vision model, and app A's text run failed.
-func TestNeedsAreMatchedAgainstWhatTheModelCanDo(t *testing.T) {
+// Spec sections 6, 8 and 9: an app that asks for an exact model gets it; what
+// it says it will use it for is info only. This replays the case found on
+// 2026-12-15: app B asked the text-only Qwen2.5 (MLX, model_type qwen2) for
+// vision.describe, the hub took B's word for it, loaded the model as a vision
+// model, and app A's text run failed.
+func TestAnExactModelIsHandedOverAndRunsByItsOwnFiles(t *testing.T) {
 	real := engines["mlx"].(*mlxEngine)
 	registerEngine(kindProbe{real})
 	t.Cleanup(func() { registerEngine(real) })
@@ -39,60 +40,62 @@ func TestNeedsAreMatchedAgainstWhatTheModelCanDo(t *testing.T) {
 		"org/qwen-vl/config.json":         []byte(`{"model_type": "qwen3_vl", "vision_config": {"depth": 2}}`),
 		"org/qwen-vl/model.safetensors":   []byte("weights"),
 	}}
-	h, store, c, _ := setupControl(t, fake)
+	h, store := setupHF(t, fake)
 	a := acceptedAs(t, h, store, "com.example.a")
 	b := acceptedAs(t, h, store, "com.example.b")
 	const text = "org--qwen-text@main"
+	run := func(tok, id, capability string) (int, map[string]any) {
+		return h.do("POST", "/mhp/v1/models/"+id+"/run", tok, map[string]any{"capability": capability, "input": map[string]any{"prompt": "hi"}})
+	}
 
 	_, job := h.do("POST", "/mhp/v1/models/download", a, mlxRequest("org/qwen-text", "text.generate"))
 	if d := waitDownload(h, a, job["id"].(string)); d["status"] != "done" {
 		t.Fatalf("A's download: %v", d)
 	}
 
-	// B asks the text-only model for an image need: refused, and nothing changes.
+	// B asks for the exact Qwen2.5, saying it will describe images: it gets it,
+	// with no questions, and its use case is recorded as info.
+	pref := map[string]any{"source": "huggingface", "repo": "org/qwen-text", "revision": "main", "files": []string{"config.json", "model.safetensors"}}
+	if _, out := h.do("POST", "/mhp/v1/models/resolve", b, map[string]any{"capability": "vision.describe", "preferred": pref}); out["status"] != "available" {
+		t.Fatalf("the exact model asked for must be handed over: %v", out)
+	}
 	code, out := h.do("POST", "/mhp/v1/models/download", b, mlxRequest("org/qwen-text", "vision.describe"))
-	if code != 400 || errCode(out) != "capability_unsupported" ||
-		!strings.Contains(out["error"].(map[string]any)["message"].(string), "can do text.generate; it cannot serve vision.describe") {
-		t.Fatalf("B's request: %d %v", code, out)
+	if code != 202 || out["status"] != "done" {
+		t.Fatalf("B's request for the exact model: %d %v", code, out)
+	}
+	if u, _ := store.Usage(text); u["com.example.b"] == nil || strings.Join(u["com.example.b"].Capabilities, ",") != "vision.describe" {
+		t.Fatalf("B's use case must be recorded: %+v", u)
 	}
 	if m, _ := store.Model(text); strings.Join(m.Capabilities, ",") != "text.generate" {
-		t.Fatalf("the model must still be text only: %v", m.Capabilities)
-	}
-	if u, _ := store.Usage(text); u["com.example.b"] != nil {
-		t.Fatalf("a refused request must not be recorded: %+v", u)
-	}
-	_, list := c.do("GET", "/control/v1/downloads", nil)
-	if jobs := list["downloads"].([]any); len(jobs) != 1 || len(jobs[0].(map[string]any)["requested_by"].([]any)) != 1 {
-		t.Fatalf("a refused request must add no download: %v", jobs)
-	}
-	pref := map[string]any{"source": "huggingface", "repo": "org/qwen-text", "revision": "main"}
-	if _, out := h.do("POST", "/mhp/v1/models/resolve", b, map[string]any{"capability": "vision.describe", "preferred": pref}); out["status"] != "missing" {
-		t.Fatalf("a text-only model must never be offered for an image need: %v", out)
+		t.Fatalf("what B says changes nothing about the model: %v", m.Capabilities)
 	}
 
-	// A's text run keeps working, with the text loader.
-	code, out = h.do("POST", "/mhp/v1/models/"+text+"/run", a, map[string]any{"capability": "text.generate", "input": map[string]any{"prompt": "hi"}})
-	if code != 200 || out["output"].(map[string]any)["kind"] != "lm" {
-		t.Fatalf("A's text run: %d %v", code, out)
+	// B's image run fails with a clear error; A's text runs keep working, with
+	// the text loader picked from the model's config.json.
+	code, out = run(b, text, "vision.describe")
+	if code != 400 || errCode(out) != "capability_unsupported" ||
+		out["error"].(map[string]any)["message"] != "org/qwen-text can do text.generate; it cannot run vision.describe" {
+		t.Fatalf("B's image run: %d %v", code, out)
 	}
-	if code, _ := h.do("POST", "/mhp/v1/models/"+text+"/run", b, map[string]any{"capability": "vision.describe", "input": map[string]any{}}); code != 400 {
-		t.Fatalf("an image run on a text-only model: %d, want 400", code)
-	}
-
-	// A model not yet stored is judged from its config.json before any weights
-	// are downloaded.
-	before := fake.fetches.Load()
-	if code, out := h.do("POST", "/mhp/v1/models/download", b, mlxRequest("org/qwen-new", "vision.describe")); code != 400 || errCode(out) != "capability_unsupported" {
-		t.Fatalf("a new text-only model asked for an image need: %d %v", code, out)
-	}
-	if n := fake.fetches.Load() - before; n != 1 {
-		t.Fatalf("only config.json may be fetched to decide, %d files were", n)
-	}
-	if _, err := store.Model("org--qwen-new@main"); err == nil {
-		t.Fatal("a refused download must leave nothing in the store")
+	for i := 0; i < 2; i++ {
+		if code, out := run(a, text, "text.generate"); code != 200 || out["output"].(map[string]any)["kind"] != "lm" {
+			t.Fatalf("A's text run %d: %d %v", i, code, out)
+		}
 	}
 
-	// A multimodal model serves an image need and a text need.
+	// An exact model not yet stored is downloaded as asked, whatever the app
+	// says it will use it for.
+	_, job = h.do("POST", "/mhp/v1/models/download", b, mlxRequest("org/qwen-new", "vision.describe"))
+	if d := waitDownload(h, b, job["id"].(string)); d["status"] != "done" {
+		t.Fatalf("the exact model must be downloaded: %v", d)
+	}
+
+	// Without an exact model, the hub shortlists candidates by what each model's
+	// files say it can do; the app's fit tests decide. A text-only model is not
+	// shortlisted for an image need; a multimodal one serves a text need too.
+	if _, out := h.do("POST", "/mhp/v1/models/resolve", b, map[string]any{"capability": "vision.describe"}); out["status"] != "missing" {
+		t.Fatalf("no model on the computer takes images yet: %v", out)
+	}
 	_, job = h.do("POST", "/mhp/v1/models/download", b, mlxRequest("org/qwen-vl", "vision.describe"))
 	if d := waitDownload(h, b, job["id"].(string)); d["status"] != "done" {
 		t.Fatalf("B's multimodal download: %v", d)
@@ -102,17 +105,19 @@ func TestNeedsAreMatchedAgainstWhatTheModelCanDo(t *testing.T) {
 	}
 	_, out = h.do("POST", "/mhp/v1/models/resolve", b, map[string]any{"capability": "vision.describe"})
 	if cands, _ := out["candidates"].([]any); out["status"] != "candidates" || len(cands) != 1 || cands[0].(map[string]any)["id"] != "org--qwen-vl@main" {
-		t.Fatalf("only the multimodal model serves an image need: %v", out)
+		t.Fatalf("only the multimodal model is shortlisted for an image need: %v", out)
 	}
-	_, out = h.do("POST", "/mhp/v1/models/resolve", a, map[string]any{"capability": "text.generate"})
-	if cands, _ := out["candidates"].([]any); len(cands) != 2 {
-		t.Fatalf("both models serve a text need: %v", out)
+	if _, out = h.do("POST", "/mhp/v1/models/resolve", a, map[string]any{"capability": "text.generate"}); len(out["candidates"].([]any)) != 3 {
+		t.Fatalf("every model shortlisted for a text need: %v", out)
 	}
-	code, out = h.do("POST", "/mhp/v1/models/org--qwen-vl@main/run", a, map[string]any{"capability": "text.generate", "input": map[string]any{"prompt": "hi"}})
-	if code != 200 || out["output"].(map[string]any)["kind"] != "vlm" {
+	if code, out := run(a, "org--qwen-vl@main", "text.generate"); code != 200 || out["output"].(map[string]any)["kind"] != "vlm" {
 		t.Fatalf("a text run on the multimodal model: %d %v", code, out)
 	}
-	if code, out := h.do("POST", "/mhp/v1/models/download", a, mlxRequest("org/qwen-vl", "text.generate")); code != 202 || out["status"] != "done" {
-		t.Fatalf("a text need asked of the stored multimodal model: %d %v", code, out)
+
+	// The exact model includes its files: within one repo, other files (another
+	// quantization) are not the model the hub holds.
+	other := map[string]any{"source": "huggingface", "repo": "org/qwen-text", "revision": "main", "files": []string{"model-q4.safetensors"}}
+	if _, out := h.do("POST", "/mhp/v1/models/resolve", a, map[string]any{"capability": "text.generate", "preferred": other}); out["status"] == "available" {
+		t.Fatalf("other files of the repo are not the stored model: %v", out)
 	}
 }

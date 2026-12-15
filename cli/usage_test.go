@@ -69,12 +69,13 @@ func TestUsageRecordsEveryRequestAndRun(t *testing.T) {
 	if ub == nil || strings.Join(ub.Capabilities, ",") != "text.generate" || ub.FirstUsed != nil {
 		t.Fatalf("the second client's record: %+v", ub)
 	}
-	// A use case the model cannot serve is refused and recorded nowhere.
-	if code, out := h.do("POST", "/mhp/v1/models/download", b, ggufRequest("text.embed")); code != 400 || errCode(out) != "capability_unsupported" {
-		t.Fatalf("a GGUF model asked for text.embed: %d %v", code, out)
+	// What an app says it will use the model for is info only: recorded, and it
+	// changes nothing about the model.
+	if code, out := h.do("POST", "/mhp/v1/models/download", b, ggufRequest("text.embed")); code != 202 || out["status"] != "done" {
+		t.Fatalf("the exact model asked for with another use case: %d %v", code, out)
 	}
-	if u, _ = store.Usage(id); strings.Join(u["com.example.b"].Capabilities, ",") != "text.generate" {
-		t.Fatalf("a refused request must add nothing: %+v", u["com.example.b"])
+	if u, _ = store.Usage(id); strings.Join(u["com.example.b"].Capabilities, ",") != "text.generate,text.embed" {
+		t.Fatalf("the use case must be recorded: %+v", u["com.example.b"])
 	}
 	if m, _ := store.Model(id); strings.Join(m.Capabilities, ",") != "text.generate" {
 		t.Fatalf("what the model can do comes from its files: %v", m.Capabilities)

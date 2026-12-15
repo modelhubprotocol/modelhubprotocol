@@ -48,13 +48,11 @@ type Requester struct {
 // clears it, and as the control interface shows it.
 type Job struct {
 	Download
-	Request DownloadRequest `json:"request"`
-	Files   []string        `json:"files"`
-	// What the model can do, from its files (for MLX, its config.json).
-	Capabilities []string    `json:"capabilities"`
-	RequestedBy  []Requester `json:"requested_by"`
-	StartedAt    time.Time   `json:"started_at"`
-	EndedAt      *time.Time  `json:"ended_at,omitempty"`
+	Request     DownloadRequest `json:"request"`
+	Files       []string        `json:"files"`
+	RequestedBy []Requester     `json:"requested_by"`
+	StartedAt   time.Time       `json:"started_at"`
+	EndedAt     *time.Time      `json:"ended_at,omitempty"`
 
 	cancel context.CancelFunc
 }
@@ -195,10 +193,6 @@ func (d *Downloader) Start(r DownloadRequest, clientID string) (*Download, *APIE
 
 	d.mu.Lock()
 	if j := d.runningLocked(id); j != nil {
-		if apiErr := cannotServe(r, j.Capabilities); apiErr != nil {
-			d.mu.Unlock()
-			return nil, apiErr
-		}
 		j.RequestedBy = append(j.RequestedBy, asked)
 		d.saveLocked()
 		c := j.Download
@@ -222,24 +216,8 @@ func (d *Downloader) Start(r DownloadRequest, clientID string) (*Download, *APIE
 			return nil, &APIError{400, "bad_request", "bad file name " + f}
 		}
 	}
-	// What the model can do, from its own files, before anything is downloaded:
-	// its format from the file names and, when it has one, its config.json.
-	format := detectFormat("", files)
-	if format == "" {
+	if detectFormat("", files) == "" {
 		return nil, &APIError{400, "unsupported_format", "no gguf, onnx, mlx or coreml files in the request"}
-	}
-	var config []byte
-	if m, err := d.store.Model(id); err == nil && m.Repo == r.Repo && m.Revision == r.Revision {
-		config, _ = os.ReadFile(filepath.Join(d.store.ModelDir(id), "config.json"))
-	} else if contains(files, "config.json") {
-		var err error
-		if config, err = d.fetchSmall(r.Repo, r.Revision, "config.json"); err != nil {
-			return nil, &APIError{502, "source_error", "config.json: " + err.Error()}
-		}
-	}
-	can := modelCapabilities(format, r.Repo, files, config)
-	if apiErr := cannotServe(r, can); apiErr != nil {
-		return nil, apiErr
 	}
 
 	d.mu.Lock()
@@ -252,7 +230,7 @@ func (d *Downloader) Start(r DownloadRequest, clientID string) (*Download, *APIE
 		return &c, nil
 	}
 	j := &Job{Download: Download{ID: newToken()[:16], ModelID: id}, Request: r, Files: files,
-		Capabilities: can, RequestedBy: []Requester{asked}, StartedAt: asked.At}
+		RequestedBy: []Requester{asked}, StartedAt: asked.At}
 	// A model is downloaded once: when the store already holds this repo at this
 	// revision with every file asked for, nothing is fetched and the answer is a
 	// download that is already done.
@@ -267,37 +245,6 @@ func (d *Downloader) Start(r DownloadRequest, clientID string) (*Download, *APIE
 	d.saveLocked()
 	c := j.Download
 	return &c, nil
-}
-
-// cannotServe refuses a request whose capabilities the model cannot serve.
-func cannotServe(r DownloadRequest, can []string) *APIError {
-	var missing []string
-	for _, c := range r.Capabilities {
-		if !contains(can, c) {
-			missing = append(missing, c)
-		}
-	}
-	if len(missing) == 0 {
-		return nil
-	}
-	what := "nothing the hub can run"
-	if len(can) > 0 {
-		what = strings.Join(can, ", ")
-	}
-	return &APIError{400, "capability_unsupported", fmt.Sprintf("%s can do %s; it cannot serve %s", r.Repo, what, strings.Join(missing, ", "))}
-}
-
-// fetchSmall downloads one small file of a repo, such as config.json, into memory.
-func (d *Downloader) fetchSmall(repo, rev, file string) ([]byte, error) {
-	resp, err := http.Get(fmt.Sprintf("%s/%s/resolve/%s/%s", d.hf, repo, url.PathEscape(rev), file))
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	return io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 }
 
 // startLocked runs the job's download in the background; d.mu must be held.

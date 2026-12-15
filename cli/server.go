@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/http"
 	"os"
@@ -148,10 +149,14 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request, c *Client) {
 	writeJSON(w, 200, map[string]string{"id": c.ID, "name": c.Name, "status": c.Status})
 }
 
+// modelRef names an exact model: repo and revision and, optionally, the files
+// that make it (within a GGUF repo, the files are what tell one quantization
+// from another).
 type modelRef struct {
-	Source   string `json:"source"`
-	Repo     string `json:"repo"`
-	Revision string `json:"revision"`
+	Source   string   `json:"source"`
+	Repo     string   `json:"repo"`
+	Revision string   `json:"revision"`
+	Files    []string `json:"files"`
 }
 
 func (s *Server) resolve(w http.ResponseWriter, r *http.Request, c *Client) {
@@ -178,8 +183,9 @@ func (s *Server) resolve(w http.ResponseWriter, r *http.Request, c *Client) {
 	if in.Preferred != nil && in.Preferred.Repo != "" {
 		want := ModelID(in.Preferred.Repo, in.Preferred.Revision)
 		for _, m := range models {
-			// The preferred model is offered only when it can serve the need.
-			if m.ID == want && contains(m.Capabilities, in.Capability) {
+			// The exact model asked for is handed over, whatever the client says
+			// it will use it for.
+			if m.ID == want && subset(in.Preferred.Files, m.Files) {
 				writeJSON(w, 200, map[string]any{"status": "available", "model": m})
 				return
 			}
@@ -239,8 +245,8 @@ func (s *Server) runModel(c *Client, id, capability string, input map[string]any
 	if err != nil {
 		return nil, &APIError{404, "model_not_found", id}
 	}
-	if !contains(m.Capabilities, capability) {
-		return nil, &APIError{400, "unknown_capability", "model " + id + " does not declare " + capability}
+	if apiErr := cannotRun(m, capability); apiErr != nil {
+		return nil, apiErr
 	}
 	e, ok := engines[m.Format]
 	if !ok || e.Available() != nil {
@@ -285,8 +291,8 @@ func (s *Server) runStream(w http.ResponseWriter, c *Client, id, capability stri
 		writeErr(w, &APIError{404, "model_not_found", id})
 		return
 	}
-	if !contains(m.Capabilities, capability) {
-		writeErr(w, &APIError{400, "unknown_capability", "model " + id + " does not declare " + capability})
+	if apiErr := cannotRun(m, capability); apiErr != nil {
+		writeErr(w, apiErr)
 		return
 	}
 	e, ok := engines[m.Format]
@@ -442,6 +448,32 @@ func similarity(a, b string) float64 {
 	}
 	d := float64(prev[len(rb)])
 	return math.Max(0, 1-d/float64(max(len(ra), len(rb))))
+}
+
+// cannotRun refuses a run with a capability the model cannot do, by what its
+// own files say it can do.
+func cannotRun(m *Model, capability string) *APIError {
+	if !knownCapability(capability) {
+		return &APIError{400, "unknown_capability", capability}
+	}
+	if contains(m.Capabilities, capability) {
+		return nil
+	}
+	what := "nothing the hub can run"
+	if len(m.Capabilities) > 0 {
+		what = strings.Join(m.Capabilities, ", ")
+	}
+	return &APIError{400, "capability_unsupported", fmt.Sprintf("%s can do %s; it cannot run %s", m.Repo, what, capability)}
+}
+
+// subset reports whether every item of a is in b.
+func subset(a, b []string) bool {
+	for _, x := range a {
+		if !contains(b, x) {
+			return false
+		}
+	}
+	return true
 }
 
 func contains(xs []string, x string) bool {
