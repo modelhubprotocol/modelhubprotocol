@@ -25,6 +25,7 @@ go build -o mhp .
 
 ```
 ./mhp serve                 # 127.0.0.1:7777, data in ~/.modelhub (MHP_HOME overrides)
+./mhp serve --parent-pid <pid>   # also stop when process <pid> exits (an app that runs the hub)
 ./mhp clients               # who asked to use the hub
 ./mhp accept <client-id>    # the user accepts a client
 ./mhp models                # models in the store

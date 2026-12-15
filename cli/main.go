@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -19,7 +20,9 @@ const Version = "0.1.0"
 const usage = `mhp: the Model Hub Protocol reference hub
 
 usage:
-  mhp serve [--port 7777]       run the hub on 127.0.0.1
+  mhp serve [--port 7777] [--parent-pid <pid>]
+                                run the hub on 127.0.0.1; with --parent-pid it
+                                stops when process <pid> exits (macOS)
   mhp clients                   list registered clients
   mhp accept <client-id>        accept a client (the user's approval)
   mhp reject <client-id>        reject a client
@@ -43,8 +46,9 @@ func main() {
 	case "serve":
 		fs := flag.NewFlagSet("serve", flag.ExitOnError)
 		port := fs.Int("port", 7777, "port on 127.0.0.1")
+		parent := fs.Int("parent-pid", 0, "stop when the process with this pid exits (macOS)")
 		_ = fs.Parse(os.Args[2:])
-		serve(store, *port)
+		serve(store, *port, *parent)
 	case "clients":
 		cs, err := store.Clients()
 		if err != nil {
@@ -79,7 +83,9 @@ func main() {
 	}
 }
 
-func serve(store *Store, port int) {
+// serve runs the hub until SIGINT or SIGTERM, or until process parentPID exits
+// when it is not 0. Either way it stops every engine, then the server.
+func serve(store *Store, port, parentPID int) {
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -90,15 +96,29 @@ func serve(store *Store, port int) {
 		fatal(err)
 	}
 	hs := &http.Server{Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	var once sync.Once
+	shutdown := func() {
+		once.Do(func() {
+			StopAll()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = hs.Shutdown(ctx)
+		})
+	}
 	go func() {
 		ch := make(chan os.Signal, 1)
 		signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
 		<-ch
-		StopAll()
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = hs.Shutdown(ctx)
+		shutdown()
 	}()
+	if parentPID != 0 {
+		if err := watchParent(parentPID, func() {
+			fmt.Fprintf(os.Stderr, "mhp: process %d exited; stopping\n", parentPID)
+			shutdown()
+		}); err != nil {
+			fatal(fmt.Errorf("--parent-pid %d: %w", parentPID, err))
+		}
+	}
 	fmt.Fprintf(os.Stderr, "mhp %s listening on %s (formats: %v)\n", Version, addr, SupportedFormats())
 	if err := hs.Serve(ln); err != nil && err != http.ErrServerClosed {
 		fatal(err)
