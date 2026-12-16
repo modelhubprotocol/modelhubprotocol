@@ -7,6 +7,8 @@ package main
 //
 //   GET  /control/v1/clients                     every client, with its status
 //   POST /control/v1/clients/{id}/accept|reject|revoke
+//   DELETE /control/v1/clients/{id}              remove a client: its registration, token and
+//                                                usage records; the models it used stay
 //   GET  /control/v1/events                      server-sent events; "client_registered"
 //                                                when a new client registers
 //   GET  /control/v1/downloads                   every download kept, oldest first
@@ -86,6 +88,7 @@ func (s *Server) ControlHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /control/v1/clients", s.controlClients)
 	mux.HandleFunc("POST /control/v1/clients/{id}/{action}", s.controlClientAction)
+	mux.HandleFunc("DELETE /control/v1/clients/{id}", s.controlRemoveClient)
 	mux.HandleFunc("GET /control/v1/events", s.controlEvents)
 	mux.HandleFunc("GET /control/v1/downloads", s.controlDownloads)
 	mux.HandleFunc("POST /control/v1/downloads/clear", s.controlDownloadsClear)
@@ -322,6 +325,19 @@ func (s *Server) controlClientAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, viewClient(c))
+}
+
+func (s *Server) controlRemoveClient(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if c, err := s.store.Client(id); err != nil || c == nil {
+		writeErr(w, &APIError{404, "not_found", "no client with id " + id})
+		return
+	}
+	if err := s.store.RemoveClient(id); err != nil {
+		writeErr(w, &APIError{500, "internal", err.Error()})
+		return
+	}
+	writeJSON(w, 200, map[string]string{"removed": id})
 }
 
 func (s *Server) controlEvents(w http.ResponseWriter, r *http.Request) {

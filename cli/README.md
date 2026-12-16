@@ -41,6 +41,7 @@ What the user does in a hub's own UI, served only on the unix socket given to `-
 |---|---|
 | `GET /control/v1/clients` | every client and its status (never its token) |
 | `POST /control/v1/clients/{id}/accept`, `/reject`, `/revoke` | the user's decision on a client |
+| `DELETE /control/v1/clients/{id}` | remove a client: its registration, token, usage records and recorded needs; the models it used stay; if it comes back it registers as new and waits for acceptance |
 | `GET /control/v1/events` | server-sent events: `client_registered` when a new client registers |
 | `GET /control/v1/downloads` | every download kept (in `downloads.json` until cleared), with the clients that asked for it and when |
 | `POST /control/v1/downloads/{id}/cancel`, `/retry` | cancel a running download; retry a failed or cancelled one |

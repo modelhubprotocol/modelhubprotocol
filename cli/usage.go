@@ -264,6 +264,10 @@ func (s *Store) RecordNeed(n Need) error {
 		n.Count, n.FirstAt, n.LastAt = 1, now, now
 		needs = append(needs, &n)
 	}
+	return s.saveNeedsLocked(needs)
+}
+
+func (s *Store) saveNeedsLocked(needs []*Need) error {
 	b, _ := json.MarshalIndent(needs, "", "  ")
 	tmp := s.needsPath() + ".tmp"
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
@@ -277,4 +281,47 @@ func (s *Store) Needs() ([]*Need, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.loadNeeds()
+}
+
+// RemoveClient is the user removing an app: its registration and token, its
+// usage records on every model and its recorded needs are deleted. The models
+// it used stay. If the app comes back, it registers as new.
+func (s *Store) RemoveClient(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	clients, err := s.loadClients()
+	if err != nil {
+		return err
+	}
+	if _, ok := clients[id]; !ok {
+		return errors.New("no client with id " + id)
+	}
+	u, err := s.loadUsage()
+	if err != nil {
+		return err
+	}
+	needs, err := s.loadNeeds()
+	if err != nil {
+		return err
+	}
+	delete(clients, id)
+	if err := s.saveClients(clients); err != nil {
+		return err
+	}
+	for modelID, uses := range u {
+		delete(uses, id)
+		if len(uses) == 0 {
+			delete(u, modelID)
+		}
+	}
+	if err := s.saveUsage(u); err != nil {
+		return err
+	}
+	kept := needs[:0]
+	for _, n := range needs {
+		if n.ClientID != id {
+			kept = append(kept, n)
+		}
+	}
+	return s.saveNeedsLocked(kept)
 }
