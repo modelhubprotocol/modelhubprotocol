@@ -16,19 +16,22 @@ package main
 //   POST /control/v1/downloads/clear             removes every download not running
 //   GET  /control/v1/models                      every model, its size on disk and the
 //                                                clients that asked for it or ran it
-//   DELETE /control/v1/models/{id}               delete a model and its usage records
+//   DELETE /control/v1/models/{id}               delete a model no client uses (refused
+//                                                with model_in_use for a model one uses)
 //   GET  /control/v1/needs                       needs nothing on this computer could serve
 //   GET  /control/v1/disk                        disk space of the models only each client
 //                                                uses, and of the models no client uses
 
 import (
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -249,12 +252,32 @@ func (s *Server) controlModels(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) controlDeleteModel(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if _, err := s.store.Model(id); err != nil {
+	m, err := s.store.Model(id)
+	if err != nil {
 		writeErr(w, &APIError{404, "model_not_found", id})
 		return
 	}
 	if s.dl.Running(id) {
 		writeErr(w, &APIError{409, "download_running", "cancel the model's download first"})
+		return
+	}
+	// Only a model no client uses can be deleted.
+	uses, err := s.store.Usage(id)
+	if err != nil {
+		writeErr(w, &APIError{500, "internal", err.Error()})
+		return
+	}
+	if len(uses) > 0 {
+		var names []string
+		for cid := range uses {
+			name := cid
+			if c, _ := s.store.Client(cid); c != nil {
+				name = c.Name
+			}
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		writeErr(w, &APIError{409, "model_in_use", fmt.Sprintf("%s is used by %s; only a model no app uses can be deleted", m.Repo, strings.Join(names, ", "))})
 		return
 	}
 	Unload(id)

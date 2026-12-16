@@ -213,7 +213,7 @@ func TestNeedsNothingCouldServeAreRecorded(t *testing.T) {
 		t.Fatalf("a need the stored model serves: %v", out)
 	}
 	if _, out := h.do("POST", "/mhp/v1/models/resolve", a, map[string]any{"capability": "speech.diarize",
-		"preferred": map[string]any{"source": "huggingface", "repo": "org/tiny-gguf", "revision": "main"}}); out["status"] != "available" {
+		"preferred": map[string]any{"source": "huggingface", "repo": "org/tiny-gguf", "revision": "main", "files": []string{"model.gguf"}}}); out["status"] != "available" {
 		t.Fatalf("the exact model held: %v", out)
 	}
 

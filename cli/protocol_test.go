@@ -196,7 +196,7 @@ func TestResolveDownloadAndCandidates(t *testing.T) {
 	if d["status"] != "done" {
 		t.Fatalf("download result: %v", d)
 	}
-	pref := map[string]any{"source": "huggingface", "repo": "org/tiny-gguf", "revision": "main"}
+	pref := map[string]any{"source": "huggingface", "repo": "org/tiny-gguf", "revision": "main", "files": []string{"model.gguf"}}
 	if _, out := h.do("POST", "/mhp/v1/models/resolve", tok, map[string]any{"capability": "text.generate", "preferred": pref}); out["status"] != "available" {
 		t.Fatalf("downloaded model must be available: %v", out)
 	}

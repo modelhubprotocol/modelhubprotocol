@@ -73,7 +73,7 @@
                  "files": ["model-name-Q4_K_M.gguf"] },
   "constraints": { "languages": ["en", "es"], "max_memory_mb": 4000 }
 }</code></pre>
-    <p>A client names the exact model it wants by its Hugging Face name: the repository, the revision and, where the repository holds several quantizations (as GGUF repositories do), the file, given in <code>files</code>. An MLX repository name already carries its quantization, so the repository and revision are enough. The hub stores each model by this full name, so two quantizations of one repository are kept side by side and never replace each other.</p>
+    <p>A client names the exact model it wants by its Hugging Face name: the repository, the revision and, where the repository holds several variants side by side (the quantizations of a GGUF repository, or the exports of an ONNX repository, such as a full and a quantized model), the file, given in <code>files</code>. An MLX repository name already carries its quantization, so the repository and revision are enough. The hub stores each model by this full name, so two variants of one repository are kept side by side and never replace each other. A request that names a GGUF or ONNX repository without its file is not an exact match: the hub never hands it a stored variant of that repository as the exact model, though it may list one as a candidate.</p>
     <p>The hub answers with one of:</p>
     <table>
       <tr><th><code>"status"</code></th><th>Meaning</th><th>What the client does next</th></tr>

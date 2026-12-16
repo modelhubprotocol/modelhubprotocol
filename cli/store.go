@@ -171,7 +171,7 @@ var unsafeID = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
 func StoredModelID(repo, revision string, files []string) string {
 	var variant []string
 	for _, f := range files {
-		if ext := strings.ToLower(filepath.Ext(f)); ext == ".gguf" || ext == ".onnx" {
+		if isVariantFile(f) {
 			variant = append(variant, strings.ReplaceAll(strings.TrimSuffix(f, filepath.Ext(f)), "/", "-"))
 		}
 	}
@@ -185,7 +185,11 @@ func StoredModelID(repo, revision string, files []string) string {
 
 // FindModel is the stored model with this full name: the repo, the revision and
 // every file in files (none given matches any stored files of that repo and
-// revision). With several matches, the first by id.
+// revision), except for formats whose repos hold several variants side by
+// side, GGUF quantizations and ONNX exports: the variant is in the file, so such
+// a model matches only when files names its weights file (.gguf, .onnx), and a
+// request for the bare repo is never handed one of its stored variants. With
+// several matches, the first by id.
 func (s *Store) FindModel(repo, revision string, files []string) *Model {
 	if revision == "" {
 		revision = "main"
@@ -196,11 +200,41 @@ func (s *Store) FindModel(repo, revision string, files []string) *Model {
 	}
 	sort.Slice(models, func(i, j int) bool { return models[i].ID < models[j].ID })
 	for _, m := range models {
-		if m.Repo == repo && m.Revision == revision && subset(files, m.Files) {
+		if m.Repo == repo && m.Revision == revision && subset(files, m.Files) && namesVariant(m.Format, files) {
 			return m
 		}
 	}
 	return nil
+}
+
+// variantExt is, for each format whose repos hold several variants side by
+// side, the extension of the weights file that names the variant.
+var variantExt = map[string]string{"gguf": ".gguf", "onnx": ".onnx"}
+
+// isVariantFile reports whether f is a weights file that names a variant.
+func isVariantFile(f string) bool {
+	ext := strings.ToLower(filepath.Ext(f))
+	for _, v := range variantExt {
+		if ext == v {
+			return true
+		}
+	}
+	return false
+}
+
+// namesVariant reports whether files names a variant's weights file, for a
+// format that needs one; formats without variants always do.
+func namesVariant(format string, files []string) bool {
+	ext, ok := variantExt[format]
+	if !ok {
+		return true
+	}
+	for _, f := range files {
+		if strings.EqualFold(filepath.Ext(f), ext) {
+			return true
+		}
+	}
+	return false
 }
 
 // ModelID is the store's name for a repo at a revision.
