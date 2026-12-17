@@ -6,7 +6,7 @@ package main
 // loopback port clients use, so a client cannot accept itself.
 //
 //   GET  /control/v1/clients                     every client, with its status
-//   POST /control/v1/clients/{id}/accept|reject|revoke
+//   POST /control/v1/clients/{id}/accept|reject
 //   DELETE /control/v1/clients/{id}              remove a client: its registration, token and
 //                                                usage records; the models it used stay
 //   GET  /control/v1/events                      server-sent events; "client_registered"
@@ -308,9 +308,9 @@ func (s *Server) controlClients(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) controlClientAction(w http.ResponseWriter, r *http.Request) {
-	status, ok := map[string]string{"accept": "accepted", "reject": "rejected", "revoke": "revoked"}[r.PathValue("action")]
+	status, ok := map[string]string{"accept": "accepted", "reject": "rejected"}[r.PathValue("action")]
 	if !ok {
-		writeErr(w, &APIError{404, "not_found", "the actions are accept, reject and revoke"})
+		writeErr(w, &APIError{404, "not_found", "the actions are accept and reject"})
 		return
 	}
 	id := r.PathValue("id")

@@ -96,7 +96,7 @@ func TestControlIsNotOnTheLoopbackPort(t *testing.T) {
 	}
 }
 
-func TestControlAcceptRejectRevoke(t *testing.T) {
+func TestControlAcceptReject(t *testing.T) {
 	h, _, c, _ := setupControl(t, &fakeHF{})
 	_, reg := h.do("POST", "/mhp/v1/clients", "", map[string]string{"id": "com.example.notes", "name": "Notes", "reason": "Transcribes notes."})
 	tok := reg["token"].(string)
@@ -118,7 +118,7 @@ func TestControlAcceptRejectRevoke(t *testing.T) {
 	}
 
 	for _, step := range []struct{ action, status string }{
-		{"accept", "accepted"}, {"revoke", "revoked"}, {"accept", "accepted"}, {"reject", "rejected"},
+		{"accept", "accepted"}, {"reject", "rejected"}, {"accept", "accepted"},
 	} {
 		code, out := c.do("POST", "/control/v1/clients/com.example.notes/"+step.action, nil)
 		if code != 200 || out["status"] != step.status {
@@ -133,6 +133,9 @@ func TestControlAcceptRejectRevoke(t *testing.T) {
 	}
 	if code, _ := c.do("POST", "/control/v1/clients/nobody/accept", nil); code != 404 {
 		t.Fatalf("unknown client: %d", code)
+	}
+	if code, _ := c.do("POST", "/control/v1/clients/com.example.notes/revoke", nil); code != 404 {
+		t.Fatalf("revoke is not a control action: %d", code)
 	}
 	if code, _ := c.do("POST", "/control/v1/clients/com.example.notes/delete", nil); code != 404 {
 		t.Fatalf("unknown action: %d", code)

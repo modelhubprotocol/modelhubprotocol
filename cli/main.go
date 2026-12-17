@@ -24,7 +24,7 @@ usage:
                                 run the hub on 127.0.0.1; with --parent-pid it
                                 stops when process <pid> exits (macOS); with
                                 --control-socket it also serves the user's
-                                controls (accept, reject, revoke, the client
+                                controls (accept, reject, the client
                                 list, events) on that unix socket, mode 0600
   mhp clients                   list registered clients
   mhp accept <client-id>        accept a client (the user's approval)
