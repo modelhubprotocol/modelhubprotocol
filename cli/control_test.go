@@ -113,6 +113,9 @@ func TestControlAcceptRejectRevoke(t *testing.T) {
 	if _, ok := got["token"]; ok {
 		t.Fatalf("the control interface must never show a token: %v", got)
 	}
+	if _, ok := got["accepted_at"]; ok {
+		t.Fatalf("a pending client has no accepted_at: %v", got)
+	}
 
 	for _, step := range []struct{ action, status string }{
 		{"accept", "accepted"}, {"revoke", "revoked"}, {"accept", "accepted"}, {"reject", "rejected"},
@@ -123,6 +126,9 @@ func TestControlAcceptRejectRevoke(t *testing.T) {
 		}
 		if _, me := h.do("GET", "/mhp/v1/clients/me", tok, nil); me["status"] != step.status {
 			t.Fatalf("after %s the client sees %v", step.action, me)
+		}
+		if step.action == "accept" && out["accepted_at"] == nil {
+			t.Fatalf("an accepted client shows when it was accepted: %v", out)
 		}
 	}
 	if code, _ := c.do("POST", "/control/v1/clients/nobody/accept", nil); code != 404 {
@@ -183,6 +189,9 @@ func TestControlEventWhenAClientRegisters(t *testing.T) {
 	time.Sleep(50 * time.Millisecond) // the stream is subscribed once its headers arrive
 	h.do("POST", "/mhp/v1/clients", "", map[string]string{"id": "com.example.notes", "name": "Notes", "reason": "Transcribes notes."})
 	name, v, ok := readEvent(t, events, 2*time.Second)
+	for ok && name == "changed" { // the client list changed too
+		name, v, ok = readEvent(t, events, 2*time.Second)
+	}
 	if !ok || name != "client_registered" || v["id"] != "com.example.notes" || v["name"] != "Notes" || v["status"] != "pending" {
 		t.Fatalf("event: %q %v %v", name, v, ok)
 	}
@@ -194,4 +203,33 @@ func TestControlEventWhenAClientRegisters(t *testing.T) {
 	if name, v, ok := readEvent(t, events, 300*time.Millisecond); ok {
 		t.Fatalf("a repeated registration sent %q %v", name, v)
 	}
+}
+
+// A hub UI updates on events, never on a timer: every change to the clients,
+// the models or the downloads is a "changed" event naming what changed.
+func TestControlEventOnEveryChange(t *testing.T) {
+	h, store, c, _ := setupControl(t, &fakeHF{})
+	events := openEvents(t, c)
+	time.Sleep(50 * time.Millisecond)
+	expect := func(what string) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			name, v, ok := readEvent(t, events, time.Until(deadline))
+			if ok && name == "changed" && v["what"] == what {
+				return
+			}
+		}
+		t.Fatalf("no changed event for %s", what)
+	}
+	h.do("POST", "/mhp/v1/clients", "", map[string]string{"id": "com.example.notes", "name": "Notes"})
+	expect("clients")
+	c.do("POST", "/control/v1/clients/com.example.notes/accept", nil)
+	expect("clients")
+	tok := acceptedAs(t, h, store, "com.example.downloader")
+	h.do("POST", "/mhp/v1/models/download", tok, map[string]any{"source": "huggingface", "repo": "org/missing",
+		"capabilities": []string{"text.generate"}, "files": []string{"model.gguf"}})
+	expect("downloads")
+	c.do("DELETE", "/control/v1/clients/com.example.notes", nil)
+	expect("clients")
 }

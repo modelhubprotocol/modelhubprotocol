@@ -57,7 +57,12 @@ func TestControlRemoveApp(t *testing.T) {
 	if back["status"] != "pending" || back["token"] == oldToken {
 		t.Fatalf("a removed app that comes back registers as new: %v", back)
 	}
-	if name, v, ok := readEvent(t, events, 2*time.Second); !ok || name != "client_registered" || v["id"] != "com.example.gone" {
+	name, v, ok := readEvent(t, events, 2*time.Second)
+	// Skip the change events and earlier registrations still queued.
+	for ok && (name == "changed" || (name == "client_registered" && v["id"] != "com.example.gone")) {
+		name, v, ok = readEvent(t, events, 2*time.Second)
+	}
+	if !ok || name != "client_registered" || v["id"] != "com.example.gone" {
 		t.Fatalf("its return is a new registration event: %q %v %v", name, v, ok)
 	}
 	if code, out := h.do("POST", "/mhp/v1/models/resolve", back["token"].(string), map[string]any{"capability": "text.generate"}); code != 403 || errCode(out) != "not_accepted" {

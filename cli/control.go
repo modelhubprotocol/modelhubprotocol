@@ -13,25 +13,21 @@ package main
 //                                                when a new client registers
 //   GET  /control/v1/downloads                   every download kept, oldest first
 //   POST /control/v1/downloads/{id}/cancel|retry
-//   POST /control/v1/downloads/clear             removes every download not running
 //   GET  /control/v1/models                      every model, its size on disk and the
 //                                                clients that asked for it or ran it
-//   DELETE /control/v1/models/{id}               delete a model no client uses (refused
-//                                                with model_in_use for a model one uses)
+//   DELETE /control/v1/models/{id}               delete a model and its usage records
 //   GET  /control/v1/needs                       needs nothing on this computer could serve
 //   GET  /control/v1/disk                        disk space of the models only each client
 //                                                uses, and of the models no client uses
 
 import (
 	"encoding/json"
-	"fmt"
 	"io/fs"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -44,10 +40,12 @@ type ClientView struct {
 	Reason    string    `json:"reason,omitempty"`
 	Status    string    `json:"status"`
 	CreatedAt time.Time `json:"created_at"`
+	// AcceptedAt is when the user last accepted the client, if ever.
+	AcceptedAt *time.Time `json:"accepted_at,omitempty"`
 }
 
 func viewClient(c *Client) ClientView {
-	return ClientView{ID: c.ID, Name: c.Name, Reason: c.Reason, Status: c.Status, CreatedAt: c.CreatedAt}
+	return ClientView{ID: c.ID, Name: c.Name, Reason: c.Reason, Status: c.Status, CreatedAt: c.CreatedAt, AcceptedAt: c.AcceptedAt}
 }
 
 // events fans server-sent events out to every open /control/v1/events stream.
@@ -94,7 +92,6 @@ func (s *Server) ControlHandler() http.Handler {
 	mux.HandleFunc("DELETE /control/v1/clients/{id}", s.controlRemoveClient)
 	mux.HandleFunc("GET /control/v1/events", s.controlEvents)
 	mux.HandleFunc("GET /control/v1/downloads", s.controlDownloads)
-	mux.HandleFunc("POST /control/v1/downloads/clear", s.controlDownloadsClear)
 	mux.HandleFunc("POST /control/v1/downloads/{id}/{action}", s.controlDownloadAction)
 	mux.HandleFunc("GET /control/v1/models", s.controlModels)
 	mux.HandleFunc("DELETE /control/v1/models/{id}", s.controlDeleteModel)
@@ -252,8 +249,7 @@ func (s *Server) controlModels(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) controlDeleteModel(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	m, err := s.store.Model(id)
-	if err != nil {
+	if _, err := s.store.Model(id); err != nil {
 		writeErr(w, &APIError{404, "model_not_found", id})
 		return
 	}
@@ -261,25 +257,8 @@ func (s *Server) controlDeleteModel(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, &APIError{409, "download_running", "cancel the model's download first"})
 		return
 	}
-	// Only a model no client uses can be deleted.
-	uses, err := s.store.Usage(id)
-	if err != nil {
-		writeErr(w, &APIError{500, "internal", err.Error()})
-		return
-	}
-	if len(uses) > 0 {
-		var names []string
-		for cid := range uses {
-			name := cid
-			if c, _ := s.store.Client(cid); c != nil {
-				name = c.Name
-			}
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		writeErr(w, &APIError{409, "model_in_use", fmt.Sprintf("%s is used by %s; only a model no app uses can be deleted", m.Repo, strings.Join(names, ", "))})
-		return
-	}
+	// The user can delete any model, one apps use included; its usage
+	// records go with it, and an app that needs it again asks for it again.
 	Unload(id)
 	if err := os.RemoveAll(s.store.ModelDir(id)); err != nil {
 		writeErr(w, &APIError{500, "internal", err.Error()})
@@ -289,15 +268,12 @@ func (s *Server) controlDeleteModel(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, &APIError{500, "internal", err.Error()})
 		return
 	}
+	s.store.notify("models")
 	writeJSON(w, 200, map[string]string{"deleted": id})
 }
 
 func (s *Server) controlDownloads(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"downloads": s.dl.List()})
-}
-
-func (s *Server) controlDownloadsClear(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, map[string]any{"cleared": s.dl.Clear()})
 }
 
 func (s *Server) controlDownloadAction(w http.ResponseWriter, r *http.Request) {

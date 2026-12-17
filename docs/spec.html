@@ -114,6 +114,7 @@
 
     <h2 id="use">9. Loading and using a model</h2>
     <p>The hub loads models and serves them, so clients do not ship code to load them.</p>
+    <p>A model a client used before may be gone: the user can delete models in the hub at any time to free up space, whether or not clients use them. A client SHOULD ask whether its model is still there (<code>resolve</code>, section 6) before relying on it, for example when it starts, and MUST handle <code>model_not_found</code> from <code>run</code> by resolving again and, if the model is missing, downloading it (section 8).</p>
 <pre><code>POST /mhp/v1/models/{model_id}/run
 { "capability": "speech.transcribe", "input": { "audio_url": "file:///.../note.wav" } }</code></pre>
     <p>The input and output of <code>run</code> are defined per capability. The hub decides how to load a model from the model's own files, and when to load and unload models to stay within the computer's memory. A run with a capability the model cannot do, by its own files, fails with <code>capability_unsupported</code>.</p>

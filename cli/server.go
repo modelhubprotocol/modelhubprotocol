@@ -52,7 +52,12 @@ type Server struct {
 }
 
 func NewServer(s *Store, url string) *Server {
-	return &Server{store: s, dl: NewDownloader(s), url: url}
+	srv := &Server{store: s, dl: NewDownloader(s), url: url}
+	// Every change is an event on the control interface ("changed", with what
+	// changed), so a hub's own UI updates when something changes, never on a timer.
+	s.changed = func(what string) { srv.events.publish("changed", map[string]string{"what": what}) }
+	srv.dl.changed = func() { srv.events.publish("changed", map[string]string{"what": "downloads"}) }
+	return srv
 }
 
 // WriteDiscovery writes ~/.modelhub/hub.json so clients can find the hub.

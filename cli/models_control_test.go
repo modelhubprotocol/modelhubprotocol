@@ -46,18 +46,7 @@ func TestControlDeleteModel(t *testing.T) {
 	_, job := h.do("POST", "/mhp/v1/models/download", a, ggufRequest("text.generate"))
 	waitDownload(h, a, job["id"].(string))
 
-	// A model an app uses cannot be deleted, by anything.
-	code, out := c.do("DELETE", "/control/v1/models/org--tiny-gguf@main--model", nil)
-	if code != 409 || errCode(out) != "model_in_use" ||
-		out["error"].(map[string]any)["message"] != "org/tiny-gguf is used by com.example.a; only a model no app uses can be deleted" {
-		t.Fatalf("delete of a model an app uses: %d %v", code, out)
-	}
-	if _, err := store.Model("org--tiny-gguf@main--model"); err != nil {
-		t.Fatalf("the refused model must stay: %v", err)
-	}
-	// Once no app uses it (its only app removed), it can be deleted.
-	c.do("DELETE", "/control/v1/clients/com.example.a", nil)
-	a = acceptedAs(t, h, store, "com.example.a")
+	// The user can delete a model an app uses; its usage records go with it.
 	if code, out := c.do("DELETE", "/control/v1/models/org--tiny-gguf@main--model", nil); code != 200 || out["deleted"] != "org--tiny-gguf@main--model" {
 		t.Fatalf("delete: %d %v", code, out)
 	}
@@ -92,20 +81,17 @@ func TestControlDeleteModel(t *testing.T) {
 
 // A model several apps use names them all, and a model only run (never asked
 // for) counts as used too.
-func TestControlDeleteRefusesEveryUsedModel(t *testing.T) {
+func TestControlDeletesAModelTwoAppsUse(t *testing.T) {
 	h, store, c, _ := setupControl(t, &fakeHF{})
 	a := acceptedAs(t, h, store, "com.example.a")
 	b := acceptedAs(t, h, store, "com.example.b")
 	storeTimedModel(t, store, "ran", 10)
 	runFake(h, a, "ran", "text.generate", nil, false)
 	runFake(h, b, "ran", "text.generate", nil, false)
-	code, out := c.do("DELETE", "/control/v1/models/ran", nil)
-	if code != 409 || errCode(out) != "model_in_use" ||
-		out["error"].(map[string]any)["message"] != "org/ran is used by com.example.a, com.example.b; only a model no app uses can be deleted" {
+	if code, out := c.do("DELETE", "/control/v1/models/ran", nil); code != 200 || out["deleted"] != "ran" {
 		t.Fatalf("a model two apps ran: %d %v", code, out)
 	}
-	storeTimedModel(t, store, "unused", 10)
-	if code, out := c.do("DELETE", "/control/v1/models/unused", nil); code != 200 || out["deleted"] != "unused" {
-		t.Fatalf("a model no app uses: %d %v", code, out)
+	if u, _ := store.Usage("ran"); len(u) != 0 {
+		t.Fatalf("its usage records must be gone: %v", u)
 	}
 }

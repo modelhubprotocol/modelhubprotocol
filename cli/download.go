@@ -74,6 +74,10 @@ type Downloader struct {
 	hf    string // Hugging Face base URL; MHP_HF_ENDPOINT overrides it for tests
 	mu    sync.Mutex
 	jobs  map[string]*Job
+	// changed, when set, is called after every change to the downloads, and
+	// at most twice a second while one makes progress.
+	changed    func()
+	lastNotify time.Time
 }
 
 // NewDownloader loads the downloads kept in the store. A download that was
@@ -84,6 +88,13 @@ func NewDownloader(s *Store) *Downloader {
 		base = "https://huggingface.co"
 	}
 	d := &Downloader{store: s, hf: strings.TrimRight(base, "/"), jobs: map[string]*Job{}}
+	// No download runs before the hub starts, so any attempt folder left in
+	// the store is from a hub that stopped mid-download: remove it.
+	if leftovers, err := filepath.Glob(filepath.Join(s.home, "models", "*.partial-*")); err == nil {
+		for _, p := range leftovers {
+			_ = os.RemoveAll(p)
+		}
+	}
 	if b, err := os.ReadFile(d.path()); err == nil {
 		var jobs []*Job
 		if json.Unmarshal(b, &jobs) == nil {
@@ -112,6 +123,9 @@ func (d *Downloader) saveLocked() {
 	tmp := d.path() + ".tmp"
 	if os.WriteFile(tmp, b, 0o600) == nil {
 		_ = os.Rename(tmp, d.path())
+	}
+	if d.changed != nil {
+		go d.changed()
 	}
 }
 
@@ -288,21 +302,6 @@ func (d *Downloader) Retry(id string) (*Job, *APIError) {
 	return &c, nil
 }
 
-// Clear removes every download that is not running, and returns how many.
-func (d *Downloader) Clear() int {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	n := 0
-	for id, j := range d.jobs {
-		if j.Status != "running" {
-			delete(d.jobs, id)
-			n++
-		}
-	}
-	d.saveLocked()
-	return n
-}
-
 func (d *Downloader) listFiles(repo, rev string) ([]string, error) {
 	u := fmt.Sprintf("%s/api/models/%s/revision/%s", d.hf, repo, url.PathEscape(rev))
 	resp, err := http.Get(u)
@@ -464,7 +463,14 @@ func (d *Downloader) fetch(ctx context.Context, j *Job, u, dst string) (string, 
 			h.Write(buf[:n])
 			d.mu.Lock()
 			j.Done += int64(n)
+			notify := d.changed != nil && time.Since(d.lastNotify) >= 500*time.Millisecond
+			if notify {
+				d.lastNotify = time.Now()
+			}
 			d.mu.Unlock()
+			if notify {
+				d.changed() // outside the lock: listeners may read the downloads
+			}
 		}
 		if errors.Is(rerr, io.EOF) {
 			break

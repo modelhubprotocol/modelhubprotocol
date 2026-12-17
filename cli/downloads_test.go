@@ -111,26 +111,6 @@ func TestControlCancelRetryClear(t *testing.T) {
 	if code, _ := c.do("POST", "/control/v1/downloads/"+id+"/retry", nil); code != 409 {
 		t.Fatalf("retrying a finished download: %d, want 409", code)
 	}
-
-	// A failed download, then one left running: clear removes all but the running one.
-	_, bad := h.do("POST", "/mhp/v1/models/download", tok, map[string]any{"source": "huggingface", "repo": "org/missing",
-		"capabilities": []string{"text.generate"}, "files": []string{"model.gguf"}})
-	if d := waitDownload(h, tok, bad["id"].(string)); d["status"] != "failed" {
-		t.Fatalf("missing file: %v", d)
-	}
-	fake.gate = make(chan struct{})
-	_, run := h.do("POST", "/mhp/v1/models/download", tok, map[string]any{"source": "huggingface", "repo": "org/other",
-		"capabilities": []string{"text.generate"}, "files": []string{"model.gguf"}})
-	if code, out := c.do("POST", "/control/v1/downloads/clear", nil); code != 200 || out["cleared"] != float64(2) {
-		t.Fatalf("clear: %d %v", code, out)
-	}
-	_, list := c.do("GET", "/control/v1/downloads", nil)
-	left := list["downloads"].([]any)
-	if len(left) != 1 || left[0].(map[string]any)["id"] != run["id"] {
-		t.Fatalf("only the running download may stay: %v", left)
-	}
-	close(fake.gate)
-	waitDownload(h, tok, run["id"].(string))
 }
 
 func TestDownloadsAreKeptUntilCleared(t *testing.T) {
@@ -165,5 +145,30 @@ func TestDownloadsAreKeptUntilCleared(t *testing.T) {
 		if home == restarted && (jobs[0].Status != "failed" || jobs[0].Error == "") {
 			t.Fatalf("a download running when the hub stopped is failed: %+v", jobs[0])
 		}
+	}
+}
+
+// A hub that stopped mid-download leaves its attempt folder; the next hub
+// removes it when it starts.
+func TestStartRemovesFoldersOfUnfinishedDownloads(t *testing.T) {
+	home := t.TempDir()
+	store, err := NewStore(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	left := filepath.Join(home, "models", "org--m@main.partial-abcd1234")
+	if err := os.MkdirAll(left, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	kept := filepath.Join(home, "models", "org--m@main")
+	if err := os.MkdirAll(kept, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	NewDownloader(store)
+	if _, err := os.Stat(left); !os.IsNotExist(err) {
+		t.Fatalf("the unfinished download's folder must be gone: %v", err)
+	}
+	if _, err := os.Stat(kept); err != nil {
+		t.Fatalf("a stored model's folder must stay: %v", err)
 	}
 }

@@ -84,7 +84,11 @@ func (s *Store) saveUsage(u usageMap) error {
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.usagePath())
+	if err := os.Rename(tmp, s.usagePath()); err != nil {
+		return err
+	}
+	s.notify("models") // usage is shown with the models (used by)
+	return nil
 }
 
 func (s *Store) updateUse(modelID, clientID string, f func(*Use, time.Time)) error {

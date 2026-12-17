@@ -32,6 +32,8 @@ type Client struct {
 	Status    string    `json:"status"` // pending, accepted, rejected, revoked
 	Token     string    `json:"token"`
 	CreatedAt time.Time `json:"created_at"`
+	// AcceptedAt is when the user last accepted the client; nil until then.
+	AcceptedAt *time.Time `json:"accepted_at,omitempty"`
 }
 
 // Model is a model in the hub's store.
@@ -51,6 +53,15 @@ type Model struct {
 type Store struct {
 	mu   sync.Mutex
 	home string
+	// changed, when set, is told what changed ("clients" or "models") after
+	// every save, so a hub UI can update on events instead of polling.
+	changed func(what string)
+}
+
+func (s *Store) notify(what string) {
+	if s.changed != nil {
+		s.changed(what)
+	}
 }
 
 func NewStore(home string) (*Store, error) {
@@ -82,7 +93,11 @@ func (s *Store) saveClients(m map[string]*Client) error {
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.clientsPath())
+	if err := os.Rename(tmp, s.clientsPath()); err != nil {
+		return err
+	}
+	s.notify("clients")
+	return nil
 }
 
 // Register adds a client as pending, or returns the existing record; created
@@ -142,6 +157,10 @@ func (s *Store) SetStatus(id, status string) error {
 		return errors.New("no client with id " + id)
 	}
 	c.Status = status
+	if status == "accepted" {
+		now := time.Now().UTC()
+		c.AcceptedAt = &now
+	}
 	return s.saveClients(m)
 }
 
@@ -249,7 +268,11 @@ func (s *Store) ModelDir(id string) string { return filepath.Join(s.home, "model
 
 func (s *Store) SaveModel(m *Model) error {
 	b, _ := json.MarshalIndent(m, "", "  ")
-	return os.WriteFile(filepath.Join(s.ModelDir(m.ID), "model.json"), b, 0o600)
+	if err := os.WriteFile(filepath.Join(s.ModelDir(m.ID), "model.json"), b, 0o600); err != nil {
+		return err
+	}
+	s.notify("models")
+	return nil
 }
 
 // Model reads a stored model. Its capabilities are worked out again from its
