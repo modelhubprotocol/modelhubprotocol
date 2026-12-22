@@ -1,169 +1,166 @@
 package main
 
 import (
-	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	"os"
+	"net/http"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 )
 
-// ---- MLX, through mhp-mlx, a Swift helper on mlx-swift-lm ----
+// ---- mlx-swift-lm, through the Swift helper mhp-mlx ----
+//
+// mhp-mlx loads a model with one of mlx-swift-lm's model libraries, MLXLLM,
+// MLXVLM, MLXEmbedders or MLXRerankers, and exposes that library's functions.
+//
+//   mhp-mlx version                    mlx-swift-lm's version
+//   mhp-mlx libraries                  each library and the functions it serves
+//   mhp-mlx check <dir>                loads the model with each library; one JSON
+//                                      line: {"loaded": [...], "errors": {...}}
+//   mhp-mlx serve <dir> <library>      loads it and serves the line protocol
 
-type mlxEngine struct {
-	mu      sync.Mutex
-	workers map[string]*mlxWorker
+type mlxRuntime struct {
+	once      sync.Once
+	version   string
+	functions map[string][]string
+	err       error
 }
 
-type mlxWorker struct {
-	mu   sync.Mutex
-	cmd  *exec.Cmd
-	in   io.WriteCloser
-	out  *bufio.Reader
-	dead bool
-}
+func init() { registerRuntime(&mlxRuntime{}) }
 
-func init() { registerEngine(&mlxEngine{workers: map[string]*mlxWorker{}}) }
+func (*mlxRuntime) Name() string      { return "mlx-swift-lm" }
+func (*mlxRuntime) Formats() []string { return []string{"mlx"} }
 
-func (e *mlxEngine) Format() string { return "mlx" }
+func mlxHelper() string { return helperPath("MHP_MLX_HELPER", "mlx-helper", "mhp-mlx") }
 
-// mlxHelper is the built Swift helper. MHP_MLX_HELPER overrides it;
-// otherwise cli/mlx-helper/.build/release/mhp-mlx next to the mhp binary.
-func mlxHelper() string {
-	if p := os.Getenv("MHP_MLX_HELPER"); p != "" {
-		return p
-	}
-	if exe, err := os.Executable(); err == nil {
-		p := filepath.Join(filepath.Dir(exe), "mlx-helper", ".build", "release", "mhp-mlx")
-		if _, err := os.Stat(p); err == nil {
-			return p
-		}
-	}
-	return ""
-}
-
-// mlxIsVision reports whether an MLX model's config.json describes a model
-// that takes images: it has a vision_config.
-func mlxIsVision(config []byte) bool {
-	var c map[string]json.RawMessage
-	if json.Unmarshal(config, &c) != nil {
-		return false
-	}
-	_, ok := c["vision_config"]
-	return ok
-}
-
-// Capabilities, from config.json: a model with a model_type generates text; one
-// that also has a vision_config takes images too (vision.describe, and
-// vision.ground with the UI-Venus prompt). Without a readable config.json the
-// model cannot be loaded, so it can do nothing.
-func (e *mlxEngine) Capabilities(repo string, files []string, config []byte) []string {
-	var c struct {
-		ModelType string `json:"model_type"`
-	}
-	if json.Unmarshal(config, &c) != nil || c.ModelType == "" {
-		return nil
-	}
-	if mlxIsVision(config) {
-		return []string{"text.generate", "vision.describe", "vision.ground"}
-	}
-	return []string{"text.generate"}
-}
-
-// mlxKind is the loader mhp-mlx needs for the model in dir: "vlm" for a model
-// that takes images, else "lm". It comes from config.json, never from the
-// capabilities clients asked for.
-func mlxKind(dir string) string {
-	b, _ := os.ReadFile(filepath.Join(dir, "config.json"))
-	if mlxIsVision(b) {
-		return "vlm"
-	}
-	return "lm"
-}
-
-func (e *mlxEngine) Available() error {
+func (r *mlxRuntime) Available() error {
 	if mlxHelper() == "" {
 		return fmt.Errorf("mhp-mlx not found (build mlx-helper or set MHP_MLX_HELPER)")
 	}
-	return nil
+	r.load()
+	return r.err
 }
 
-func (e *mlxEngine) worker(m *Model, dir string) (*mlxWorker, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if w, ok := e.workers[m.ID]; ok && !w.dead {
-		return w, nil
-	}
-	cmd := exec.Command(mlxHelper(), dir, mlxKind(dir))
-	in, _ := cmd.StdinPipe()
-	outPipe, _ := cmd.StdoutPipe()
-	cmd.Stderr = os.Stderr
-	if err := cmd.Start(); err != nil {
-		return nil, err
-	}
-	w := &mlxWorker{cmd: cmd, in: in, out: bufio.NewReaderSize(outPipe, 1<<20)}
-	line, err := w.out.ReadBytes('\n')
-	if err != nil || !strings.Contains(string(line), `"ready"`) {
-		_ = cmd.Process.Kill()
-		return nil, fmt.Errorf("mhp-mlx did not start: %v %s", err, line)
-	}
-	e.workers[m.ID] = w
-	return w, nil
-}
-
-func (e *mlxEngine) Run(m *Model, dir, capability string, input map[string]any) (map[string]any, error) {
-	return e.RunStream(m, dir, capability, input, nil)
-}
-
-// RunStream sends the request; the worker answers with zero or more
-// {"piece": {...}} lines (only when streaming) and one final output or error line.
-func (e *mlxEngine) RunStream(m *Model, dir, capability string, input map[string]any, piece func(map[string]any)) (map[string]any, error) {
-	w, err := e.worker(m, dir)
-	if err != nil {
-		return nil, err
-	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	req, _ := json.Marshal(map[string]any{"capability": capability, "input": input, "stream": piece != nil})
-	if _, err := w.in.Write(append(req, '\n')); err != nil {
-		w.dead = true
-		return nil, err
-	}
-	for {
-		line, err := w.out.ReadBytes('\n')
+// load reads the helper's version and, from mhp-mlx libraries, the functions
+// it serves for each library: the hub serves those and keeps no list.
+func (r *mlxRuntime) load() {
+	r.once.Do(func() {
+		r.version = helperVersion(mlxHelper())
+		out, err := exec.Command(mlxHelper(), "libraries").Output()
 		if err != nil {
-			w.dead = true
-			return nil, err
+			r.err = fmt.Errorf("mhp-mlx libraries: %w", err)
+			return
 		}
-		var resp struct {
-			Piece  map[string]any `json:"piece"`
-			Output map[string]any `json:"output"`
-			Error  string         `json:"error"`
-		}
-		if err := json.Unmarshal(line, &resp); err != nil {
-			return nil, err
-		}
-		switch {
-		case resp.Error != "":
-			return nil, fmt.Errorf("%s", resp.Error)
-		case resp.Piece != nil:
-			if piece != nil {
-				piece(resp.Piece)
-			}
-		default:
-			return resp.Output, nil
-		}
-	}
+		r.err = json.Unmarshal(out, &r.functions)
+	})
 }
 
-func (e *mlxEngine) stop() {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	for _, w := range e.workers {
-		_ = w.cmd.Process.Kill()
+func (r *mlxRuntime) Version() string {
+	r.load()
+	return r.version
+}
+
+// helperCheck runs `<helper> check <args>` and reads its answer: the ways the
+// model loads, and why each other way did not.
+func helperCheck(ctx context.Context, env []string, helper string, args ...string) ([]string, error) {
+	cmd := exec.CommandContext(ctx, helper, append([]string{"check"}, args...)...)
+	cmd.Env = append(cmd.Environ(), env...)
+	stderr := &tailBuffer{max: 8 << 10}
+	cmd.Stderr = stderr
+	out, err := cmd.Output()
+	var res struct {
+		Loaded []string          `json:"loaded"`
+		Errors map[string]string `json:"errors"`
 	}
+	if jerr := json.Unmarshal(lastLine(out), &res); jerr != nil {
+		if err == nil {
+			err = jerr
+		}
+		return nil, fmt.Errorf("%v: %s", err, lastLines(stderr.String(), 5))
+	}
+	if len(res.Loaded) == 0 {
+		var why []string
+		for k, v := range res.Errors {
+			why = append(why, k+": "+v)
+		}
+		if len(why) == 0 {
+			why = append(why, "no loader took the model")
+		}
+		return nil, fmt.Errorf("%s", strings.Join(sortedStrings(why), "\n"))
+	}
+	return res.Loaded, nil
+}
+
+func lastLine(b []byte) []byte {
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	return []byte(lines[len(lines)-1])
+}
+
+func (*mlxRuntime) Check(ctx context.Context, dir string, m *Model) ([]string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+	return helperCheck(ctx, nil, mlxHelper(), dir)
+}
+
+// loaderOption is the way to load a model a client names in its load options
+// (key), or the only way when there is one.
+func loaderOption(m *Model, key string, options map[string]any) (string, *APIError) {
+	if v, ok := options[key]; ok {
+		s, _ := v.(string)
+		for _, l := range m.Loaders {
+			if s == l {
+				return s, nil
+			}
+		}
+		return "", &APIError{400, "bad_request", fmt.Sprintf("%s %q does not load this model; these do: %s", key, s, strings.Join(m.Loaders, ", "))}
+	}
+	if len(m.Loaders) == 1 {
+		return m.Loaders[0], nil
+	}
+	return "", &APIError{400, "option_required", fmt.Sprintf("several %ss load this model; name one in options.%s: %s", key, key, strings.Join(m.Loaders, ", "))}
+}
+
+func (r *mlxRuntime) Load(m *Model, dir string, options map[string]any) (Loaded, *APIError) {
+	lib, apiErr := loaderOption(m, "library", options)
+	if apiErr != nil {
+		return nil, apiErr
+	}
+	for k := range options {
+		if k != "library" {
+			return nil, &APIError{400, "bad_request", "mlx-swift-lm's load option is library"}
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	defer cancel()
+	p, err := startHelper(ctx, nil, mlxHelper(), "serve", dir, lib)
+	if err != nil {
+		return nil, &APIError{422, "runtime_error", err.Error()}
+	}
+	r.load()
+	return &helperLoaded{p: p, functions: r.functions[lib]}, nil
+}
+
+// helperLoaded is a model served by a Swift helper.
+type helperLoaded struct {
+	p         *helperProc
+	functions []string
+}
+
+func (h *helperLoaded) Serve(w http.ResponseWriter, r *http.Request, path string) {
+	serveHelper(h.p, w, r, path, func(f string) bool {
+		for _, x := range h.functions {
+			if x == f {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func (h *helperLoaded) Close() {
+	h.p.Close()
+	<-h.p.done
 }

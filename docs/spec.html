@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Specification | Model Hub Protocol</title>
-  <meta name="description" content="Model Hub Protocol specification, version 0.1.">
+  <meta name="description" content="Model Hub Protocol specification, version 0.2.">
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="icon" href="favicon-32.png" sizes="32x32" type="image/png">
   <link rel="apple-touch-icon" href="apple-touch-icon.png">
@@ -17,27 +17,37 @@
   </header>
   <main>
     <h1>Specification</h1>
-    <p class="lede">How an app (a client) and a hub on the same computer agree on a model: registration, asking for a model, testing whether a model fits, downloading it, and using it.</p>
+    <p class="lede">How an app (a client) and a hub on the same computer agree on a model: registration, asking for a model, downloading it, loading it and calling it.</p>
     <p>The key words MUST, SHOULD and MAY are used as in RFC 2119.</p>
 
     <h2 id="roles">1. Roles</h2>
     <table>
-      <tr><th>Hub</th><td>A program on the user's computer that keeps the models, downloads them, loads them and serves them. One hub per user account.</td></tr>
-      <tr><th>Client</th><td>An app or an agent that needs a model.</td></tr>
+      <tr><th>Hub</th><td>A program on the user's computer that keeps the models, downloads them, loads them in their runtimes and serves them. One hub per user account. The hub only serves models: it holds no prompts, reads no answers and decides nothing about which model a client uses.</td></tr>
+      <tr><th>Client</th><td>An app or an agent that needs a model. The client chooses its model, tests it and calls it.</td></tr>
       <tr><th>User</th><td>The person who owns the computer. The user approves which clients may use the hub.</td></tr>
+      <tr><th>Runtime</th><td>The program or library that runs a model, for example llama.cpp for GGUF files. The hub carries the latest stable release of each of its runtimes and updates them from time to time.</td></tr>
     </table>
 
     <h2 id="transport">2. Transport</h2>
-    <p>Clients are apps, not AI assistants, so the protocol is a plain API. The hub listens on the loopback interface only, on port <code>7777</code>, and speaks JSON over HTTP. Every path starts with <code>/mhp/v1</code>. Requests and responses use <code>Content-Type: application/json</code>. A hub MUST NOT accept connections from other computers.</p>
+    <p>Clients are apps, not AI assistants, so the protocol is a plain API. The hub listens on the loopback interface only, on port <code>7777</code>, and speaks JSON over HTTP. Every path starts with <code>/mhp/v1</code>. Requests and responses use <code>Content-Type: application/json</code>, except the calls to a model's runtime (section 8), which carry what the runtime takes and gives. A hub MUST NOT accept connections from other computers.</p>
 
     <h2 id="discovery">3. Finding the hub</h2>
     <p>A client finds the hub at <code>http://127.0.0.1:7777/mhp/v1</code>. A running hub also writes a discovery file to <code>~/.modelhub/hub.json</code>, so a hub that had to use another port can still be found:</p>
 <pre><code>{
-  "protocol": "mhp/0.1",
+  "protocol": "mhp/0.2",
   "url": "http://127.0.0.1:7777/mhp/v1",
   "hub": { "name": "Example Hub", "version": "1.2.0" }
 }</code></pre>
-    <p>A client calls <code>GET /mhp/v1/hub</code> to confirm the hub is running. If the file is missing or the hub does not answer, the client SHOULD tell the user the hub is not running and ask them to start it, rather than fall back silently.</p>
+    <p>A client calls <code>GET /mhp/v1/hub</code> to confirm the hub is running. It answers with the protocol, the hub, and the runtimes it carries with their versions and the model formats each runs:</p>
+<pre><code>{
+  "protocol": "mhp/0.2",
+  "hub": { "name": "Example Hub", "version": "1.2.0" },
+  "runtimes": [
+    { "name": "llama.cpp", "version": "b13368", "formats": ["gguf"] },
+    { "name": "ONNX Runtime", "version": "1.32.0", "formats": ["onnx"] }
+  ]
+}</code></pre>
+    <p>If the file is missing or the hub does not answer, the client SHOULD tell the user the hub is not running and ask them to start it, rather than fall back silently.</p>
 
     <h2 id="registration">4. Registration</h2>
     <p>A client registers once. The user accepts or rejects it in the hub.</p>
@@ -49,93 +59,80 @@
 }</code></pre>
     <p>Response: <code>202</code> with <code>{"status": "pending", "token": "..."}</code>. The client polls <code>GET /mhp/v1/clients/me</code> with <code>Authorization: Bearer &lt;token&gt;</code> until the status is <code>accepted</code> or <code>rejected</code>. Every other request carries the token. A hub MUST NOT serve a client the user has not accepted, and MUST let the user revoke a client at any time.</p>
 
-    <h2 id="capabilities">5. Capabilities</h2>
-    <p>A capability names what a model does, independent of which model does it. Clients ask by capability so the hub can offer a model it already has.</p>
-    <p>A client asks for the exact model it wants; the hub uses each model's own files (for example its configuration: whether it takes images) to load it, and to shortlist candidates for a capability when it does not hold the exact model. What a client says it will use a model for never changes how the hub runs it. A model that takes images can also serve a text need; a text-only model is not shortlisted for an image need.</p>
+    <h2 id="models">5. Models and capabilities</h2>
+    <h3>A model is its URL</h3>
+    <p>A client names a model by its Hugging Face URL:</p>
     <table>
-      <tr><th>Capability</th><th>What the model does</th></tr>
-      <tr><td><code>text.generate</code></td><td>Writes text from a prompt.</td></tr>
-      <tr><td><code>text.embed</code></td><td>Turns text into vectors.</td></tr>
-      <tr><td><code>speech.transcribe</code></td><td>Turns speech into text.</td></tr>
-      <tr><td><code>speech.diarize</code></td><td>Tells who speaks when.</td></tr>
-      <tr><td><code>speech.synthesize</code></td><td>Turns text into speech.</td></tr>
-      <tr><td><code>speech.clone</code></td><td>Speaks in a voice given a sample of it.</td></tr>
-      <tr><td><code>vision.describe</code></td><td>Answers about an image.</td></tr>
-      <tr><td><code>vision.ground</code></td><td>Finds where on a screen or image something is.</td></tr>
+      <tr><th>URL</th><th>Names</th></tr>
+      <tr><td><code>https://huggingface.co/org/repo</code></td><td>The repository at <code>main</code>.</td></tr>
+      <tr><td><code>https://huggingface.co/org/repo/tree/{revision}</code></td><td>The repository at a revision.</td></tr>
+      <tr><td><code>https://huggingface.co/org/repo/tree/{revision}/{folder}</code></td><td>A folder of the repository, for runtimes that keep one model per folder.</td></tr>
+      <tr><td><code>https://huggingface.co/org/repo/blob/{revision}/{file}</code> or <code>.../resolve/{revision}/{file}</code></td><td>One file of the repository at a revision.</td></tr>
     </table>
-    <p>A capability request MAY add constraints: <code>languages</code>, <code>max_memory_mb</code>, <code>min_context_tokens</code>, and <code>formats</code> (for example <code>"mlx"</code>, <code>"gguf"</code>, <code>"onnx"</code>, <code>"coreml"</code>).</p>
+    <p>A GGUF model that takes images or audio needs a projector file as well. Where the model's folder holds one, it is part of the model. Where it holds several, or the projector is elsewhere, the client names the one it wants by that file's own URL, in <code>parts</code> next to the model's <code>url</code> (sections 6 and 7). <code>parts</code> is the list of the URLs of the model's parts the client names: a projector is one of a model's parts. The parts named are part of the model's name: a model with a part named is a different model from the same URL with another, or with none.</p>
+    <p>Each precision or quantization of a model is a different model with its own URL. Where a repository holds several of them side by side (the quantizations of a GGUF repository, the exports of an ONNX repository), the URL names the file: the hub never picks one. A Core ML model's variant or precision is named by the tree URL of the folder it has of its own, or else of the bundle that sets it apart (<code>https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/tree/main/EncoderInt4.mlmodelc</code>); the hub fetches the rest of the model's parts as for any model. A variant that several bundles, a folder or another repository set apart is named by those parts, each by its own URL in <code>parts</code> next to the model's <code>url</code>: Canary at int8 is <code>https://huggingface.co/FluidInference/canary-1b-v2-coreml</code> with the parts <code>.../tree/main/EncoderInt8.mlmodelc</code> and <code>.../tree/main/DecoderInt8.mlmodelc</code>, and a part in another repository is named by that repository's URL. A load option that would pick a variant or precision is refused, with the reason: the variant comes only from the URLs. The hub stores each model by its full name, the repository, the revision and the files, so two variants of one repository are kept side by side and never replace each other.</p>
+    <h3>Capability identifiers</h3>
+    <p>Capabilities come from the clients. A capability identifier is a name a client chooses for what it uses a model for, such as <code>"transcribe-meeting"</code>. The hub keeps no list of capabilities or model types: it stores the identifiers clients give and compares them as text.</p>
+    <p>A client gives capabilities as a combination: an array of arrays of identifiers, never text to be parsed. The outer array is OR, each inner array is AND. <code>[["a", "b"], ["c"]]</code> means (<code>a</code> AND <code>b</code>) OR <code>c</code>. A model matches a combination when its tags hold every identifier of at least one inner array.</p>
+    <p>Models are tagged by downloads: when the hub downloads a model for a client's combination, the model is tagged with every identifier in it. A model's tags are the tags every client put on it, so clients find the models other clients use. A tag records what clients use a model for; it never changes how the hub runs the model.</p>
 
     <h2 id="request">6. Asking for a model</h2>
 <pre><code>POST /mhp/v1/models/resolve
 {
-  "capability": "speech.transcribe",
-  "preferred": { "source": "huggingface", "repo": "org/model-name-GGUF", "revision": "main",
-                 "files": ["model-name-Q4_K_M.gguf"] },
-  "constraints": { "languages": ["en", "es"], "max_memory_mb": 4000 }
+  "url": "https://huggingface.co/org/model-name-GGUF/blob/main/model-name-Q4_K_M.gguf",
+  "parts": ["https://huggingface.co/org/model-name-GGUF/blob/main/mmproj-model-name-F16.gguf"],
+  "capabilities": [["transcribe-meeting"], ["transcribe", "english"]]
 }</code></pre>
-    <p>A client names the exact model it wants by its Hugging Face name: the repository, the revision and, where the repository holds several variants side by side (the quantizations of a GGUF repository, or the exports of an ONNX repository, such as a full and a quantized model), the file, given in <code>files</code>. An MLX repository name already carries its quantization, so the repository and revision are enough. The hub stores each model by this full name, so two variants of one repository are kept side by side and never replace each other. A request that names a GGUF or ONNX repository without its file is not an exact match: the hub never hands it a stored variant of that repository as the exact model, though it may list one as a candidate.</p>
-    <p>The hub answers with one of:</p>
+    <p><code>parts</code> is optional (section 5). The hub answers with one of:</p>
     <table>
       <tr><th><code>"status"</code></th><th>Meaning</th><th>What the client does next</th></tr>
-      <tr><td><code>available</code></td><td>The exact model asked for, by its full name, is on the computer. The hub hands it over whatever the capability.</td><td>Use it (section 9).</td></tr>
-      <tr><td><code>candidates</code></td><td>The exact model is not there, but models the hub holds look able to serve the capability, judged from their own files. The response lists them; the client's fit tests decide.</td><td>Test the candidates (section 7); if none passes, download the exact model (section 8).</td></tr>
-      <tr><td><code>missing</code></td><td>The exact model is not there, and no model the hub holds looks able to serve the capability.</td><td>Download (section 8).</td></tr>
+      <tr><td><code>available</code></td><td>The model the URL names is on the computer; <code>model</code> describes it.</td><td>Load it and call it (section 8).</td></tr>
+      <tr><td><code>missing</code></td><td>The model is not on the computer. <code>candidates</code> lists the stored models whose tags match the combination; it can be empty.</td><td>Test the candidates by loading and calling them. The client decides: if none fits, or there are none, it asks for its own model to be downloaded (section 7).</td></tr>
     </table>
+    <p>A model in an answer has its <code>id</code>, <code>url</code>, <code>repo</code>, <code>revision</code>, <code>files</code>, <code>format</code>, <code>runtime</code> (name and version), <code>capabilities</code> (its tags) and <code>size_bytes</code>, and <code>parts</code> when the request named parts. The hub decides nothing: it neither ranks candidates nor chooses one. The hub records every ask for a model the computer does not have: the client, the URL (and parts, if named) and the combination asked for.</p>
+    <p>A model a client used before may be gone: the user can delete models in the hub at any time, whether or not clients use them. A client SHOULD ask whether its model is still there before relying on it, for example when it starts, and MUST handle <code>model_not_found</code> by asking again.</p>
 
-    <h2 id="tests">7. Testing whether a model fits</h2>
-    <p>Models with the same capability are not always interchangeable. A client that wants to accept an existing model sends a test suite; the hub runs it on the candidate and reports the results. The client decides whether the model fits.</p>
-<pre><code>POST /mhp/v1/models/{model_id}/test
-{
-  "suite": {
-    "name": "find-on-screen-v1",
-    "capability": "vision.ground",
-    "cases": [
-      { "input": { "image_url": "file:///.../settings-window.png",
-                   "query": "the Save button" },
-        "expect": { "type": "point_in_box",
-                    "box": { "x": 812, "y": 540, "width": 96, "height": 32 } } }
-    ],
-    "pass_ratio": 0.9
-  }
-}</code></pre>
-    <p>In this example the client sends a screenshot and asks where an item is; a case passes if the point the model returns falls inside the expected box.</p>
-    <p>The response lists each case's score, whether it passed, and the time it took. A client MAY skip testing and go straight to downloading the model it prefers. The hub SHOULD remember results per client, suite and model so the same test is not run twice. A hub that does answers a repeated test from what it remembers, with <code>"cached": true</code> and the time the test ran in <code>tested_at</code>; a result just run has <code>"cached": false</code>. A suite is the same test when its whole content is the same. A result in which a case could not run is not remembered, since it says nothing about the model's fit.</p>
-
-    <h2 id="download">8. Downloading</h2>
+    <h2 id="download">7. Downloading</h2>
 <pre><code>POST /mhp/v1/models/download
-{ "source": "huggingface", "repo": "org/model-name", "revision": "main",
-  "capabilities": ["speech.transcribe"],
-  "files": ["model.safetensors", "config.json"],
-  "files_sha256": { "model.safetensors": "..." } }</code></pre>
-    <p><code>capabilities</code> is required: what the client will use the model for. It is information only: the hub records it as the client's use case and downloads the exact model asked for whatever it says. <code>files</code> is optional; without it the hub downloads every file in the repository. <code>bytes_total</code> in the progress report counts only files whose size is known in advance, so <code>bytes_done</code> can end slightly above it.</p>
-    <p>The hub downloads into its own store and reports progress at <code>GET /mhp/v1/downloads/{id}</code>. The hub MUST check the hashes the client gives, and MUST NOT download file types that can run code when loaded (for example pickle files such as <code>.bin</code>, <code>.pt</code> or <code>.ckpt</code>): a request that would download one is refused with <code>code_file_refused</code>, and there is no way for a client or the user to allow it. Weight files inside Core ML bundles (<code>.mlmodelc</code>, <code>.mlpackage</code>) are plain data and are not refused.</p>
-    <p>A model is downloaded once, whichever client asked for it. A request for a model the hub already holds, at that revision and with every file asked for, is answered with a download that is already done, and nothing is fetched. A request for a model the hub is downloading gets that download: the same <code>id</code> and progress. The hub records every request's <code>capabilities</code> as that client's use case for the model, a request for a model it already holds included; they never change how the hub runs the model.</p>
-    <p>The progress report's <code>status</code> is <code>running</code>, <code>done</code>, <code>failed</code> (with an <code>error</code>) or <code>cancelled</code>: the user can cancel a download in the hub, and retry it under the same <code>id</code>.</p>
+{
+  "url": "https://huggingface.co/org/model-name-GGUF/blob/main/model-name-Q4_K_M.gguf",
+  "parts": ["https://huggingface.co/org/model-name-GGUF/blob/main/mmproj-model-name-F16.gguf"],
+  "capabilities": [["transcribe-meeting"], ["transcribe", "english"]]
+}</code></pre>
+    <p><code>parts</code> is optional, as in section 6. Response: <code>202</code> with the download: its <code>id</code>, <code>model_id</code>, <code>status</code>, <code>bytes_done</code> and <code>bytes_total</code>. Progress is at <code>GET /mhp/v1/downloads/{id}</code>; <code>status</code> is <code>running</code>, <code>done</code>, <code>failed</code> (with an <code>error</code>) or <code>cancelled</code>. The user can cancel a download in the hub: a cancelled download goes, with everything it fetched, and a new request starts it again. A failed download can be retried under the same <code>id</code>. A model is never downloaded twice at once: a request for a model already downloading, from this hub or another hub on the same models folder, waits for that download and gets its model.</p>
+    <h3>Before the download: the hub confirms the model will load</h3>
+    <p>Before every download, whatever the reason for it, the hub confirms the model will load, and does not download a model that cannot run. It runs the runtime's own load on a stand-in of the model: the model's real header or structure, fetched by partial download, with the rest empty at the real size. The empty rest is written on the computer, and nothing of it is downloaded; the hub deletes the stand-in as soon as the check ends. What the check fetched is kept for the download, which fetches only the rest, and what a failed download fetched is kept for its retry, or for a new request for the model at the same commit, across a restart of the hub too: no byte of a model is downloaded twice. Every byte is written to the kept bytes as it arrives, whatever reads it, so a failure or the hub stopping loses none: when the hub stops, it starts no request and reads on for one second, keeping what arrives, then fails its downloads with "the hub stopped during the download". The kept bytes are in the hub's own folder, never in the models folder, and go when the download is done. A cancelled download goes, and its kept bytes with it; it cannot be retried, and a new request starts it again. A runtime that loads the stand-in loads the model. A refused request is answered with an error and its reason, and nothing is downloaded:</p>
+    <table>
+      <tr><th>Code</th><th>When</th></tr>
+      <tr><td><code>unsupported_model</code></td><td>None of the hub's runtimes runs the files the URL names, or the repository lists a file by a name that is absolute or leaves the model's folder. The message says what the hub found.</td></tr>
+      <tr><td><code>load_failed</code></td><td>The runtime's load of the stand-in failed. The message is the runtime's own.</td></tr>
+      <tr><td><code>code_file_refused</code></td><td>The model needs a file that can run code when loaded: <code>.ckpt</code>, <code>.pt</code>, <code>.pth</code>, a pickled <code>.bin</code> (a pickle of any protocol, 0 to 5, or PyTorch's zip of one), <code>.pkl</code> or <code>.pickle</code>. This holds for every runtime, and neither a client nor the user can allow it. Weight files inside Core ML bundles (<code>.mlmodelc</code>, <code>.mlpackage</code>) are plain data and are not refused.</td></tr>
+      <tr><td><code>license_required</code></td><td>The repository, or one the model needs, asks for a license to be accepted before download. The hub does not sign in to Hugging Face.</td></tr>
+      <tr><td><code>file_required</code></td><td>The repository holds several variants side by side, or several files of a part the model needs (such as the projector files of a GGUF model that takes images), and the request names none. The message lists their names; the client asks again with the one it wants, in <code>url</code> or <code>parts</code>.</td></tr>
+    </table>
+    <h3>What the hub fetches</h3>
+    <p>The hub fetches everything the model needs to work, from other repositories too: for example the projector file of a GGUF model that takes images, the external data of an ONNX model, and the files a runtime's own loader fetches for a model. The same rules apply to every file: code files and repositories behind a license are refused.</p>
+    <h3>After the download</h3>
+    <p>The hub checks each file's checksum against the one Hugging Face publishes (SHA-256 for files kept with Git LFS, the Git blob hash for the others). A download that breaks, or a file whose checksum does not match, fails the download (<code>hash_mismatch</code> for a checksum), and nothing of it is in the store. The bytes of a file whose checksum does not match are not kept.</p>
+    <p>Where a runtime's load cannot reject a broken model, a model that loads may still be wrong. For such runtimes the client MUST run its own tests once the model is in the hub, before relying on it. Once the client's tests pass, the hub has shown it runs the model the client asked for. A model that downloads but fails the client's tests is the client's concern.</p>
+    <p>A model is downloaded once, whichever client asked for it. A request for a model the hub already holds is answered with a download that is already done, and nothing is fetched; the hub keeps no record of it, and its <code>id</code> reports it from the stored model. A request for a model the hub is downloading gets that download: the same <code>id</code> and progress. Every request tags the model with the identifiers in its combination, whether the model is downloaded then or already stored.</p>
 
-    <h2 id="use">9. Loading and using a model</h2>
-    <p>The hub loads models and serves them, so clients do not ship code to load them.</p>
-    <p>A model a client used before may be gone: the user can delete models in the hub at any time to free up space, whether or not clients use them. A client SHOULD ask whether its model is still there (<code>resolve</code>, section 6) before relying on it, for example when it starts, and MUST handle <code>model_not_found</code> from <code>run</code> by resolving again and, if the model is missing, downloading it (section 8).</p>
-<pre><code>POST /mhp/v1/models/{model_id}/run
-{ "capability": "speech.transcribe", "input": { "audio_url": "file:///.../note.wav" } }</code></pre>
-    <p>The input and output of <code>run</code> are defined per capability. The hub decides how to load a model from the model's own files, and when to load and unload models to stay within the computer's memory. A run with a capability the model cannot do, by its own files, fails with <code>capability_unsupported</code>.</p>
-    <h3>How results come back</h3>
+    <h2 id="use">8. Loading and calling a model</h2>
+<pre><code>POST /mhp/v1/models/{model_id}/load
+{ "options": { ... } }</code></pre>
+    <p>The hub loads the model in its runtime. <code>options</code> is optional: the runtime's own load options, the ones that shape how the model runs, as the hub documents them for each runtime (for llama.cpp, llama-server's options such as <code>ctx-size</code> and <code>n-gpu-layers</code>; for ONNX Runtime, its session options). Options that name files or folders on the computer, that download or reach the network, and the network address and port, which belong to the hub, are refused with <code>option_not_allowed</code>. Where a runtime offers several ways to load a model (for example several libraries or several managers that load it), the client names one in <code>options</code>; if it names none and there are several, the load fails with <code>option_required</code>, listing them. The answer gives the model, its runtime and version, and <code>api</code>, the address of the runtime's API for this model: <code>http://127.0.0.1:7777/mhp/v1/models/{model_id}/api</code>.</p>
+    <p>Calls under <code>api</code>, with the client's token, go to the runtime unchanged, and its answers come back unchanged, streams included. The hub writes no prompt, adds nothing to a call and reads no answer. A chat call uses the template in the model's own files; a client that wants full control sends a finished prompt where the runtime takes one.</p>
     <ul>
-      <li><strong>Request and response.</strong> By default <code>run</code> is plain HTTP with JSON: the client sends the input and receives the whole output.</li>
-      <li><strong>Streaming.</strong> When the output arrives in pieces (text token by token, speech audio as it is produced), the client asks with <code>"stream": true</code> and the hub answers with server-sent events (<code>Content-Type: text/event-stream</code>): one <code>piece</code> event per piece (for text, <code>{"text": "..."}</code>), then one <code>done</code> event with the whole output (<code>{"output": {...}}</code>), or one <code>error</code> event. A model whose engine cannot stream sends a single <code>done</code> event.</li>
-      <li><strong>Large inputs.</strong> Client and hub are on the same computer, so audio, images and other large inputs are passed as <code>file://</code> paths the hub reads, not uploaded in the request.</li>
-      <li><strong>Live audio.</strong> Capabilities that need audio flowing both ways in real time use a WebSocket on the same port. These are added to the specification when such a capability is defined.</li>
+      <li><strong>Runtimes with their own server</strong> (llama.cpp): the client calls that server's API, for example <code>POST {api}/v1/chat/completions</code>.</li>
+      <li><strong>Runtimes that are libraries</strong> (mlx-swift-lm, FluidAudio, ONNX Runtime): the hub exposes the library's own functions as the API. <code>POST {api}/{function}</code> takes the function's arguments as JSON and answers with its full result as JSON; a function that produces its result in pieces answers with one JSON object per line (<code>application/x-ndjson</code>). The hub documents each runtime's functions.</li>
     </ul>
-    <h3>OpenAI-compatible text</h3>
-    <p>For <code>text.generate</code>, a hub MAY also serve an OpenAI-compatible API under <code>/openai/v1</code> (for example <code>POST /openai/v1/chat/completions</code>), authorized with the client's token, so apps written for that API work with the hub unchanged.</p>
+    <p>Only calls that send the model data pass. Calls that would make a runtime read or write files on the computer (a file path in place of audio or an image, a call that saves or loads state, a call that changes which model the runtime serves) are refused with <code>call_not_allowed</code>. Audio, images and other inputs travel inside the request, as data (a <code>data:</code> URI or base64): a call that names media by a URL (<code>http</code>, <code>https</code>, <code>file</code> or any other scheme) is refused with <code>call_not_allowed</code>, since only the hub downloads.</p>
+<pre><code>POST /mhp/v1/models/{model_id}/unload</code></pre>
+    <p>The hub MAY also unload a model on its own, for example when the user deletes it or to free memory. A call to a model that is not loaded fails with <code>not_loaded</code>; the client loads it again.</p>
 
-    <h2 id="formats">10. Model formats</h2>
-    <p>Models are packaged for the engine that runs them, for example MLX, GGUF, ONNX or Core ML. Because the hub loads and runs the models, the format matters only to the hub: clients ask by capability and call <code>run</code>. Each hub lists the formats it supports in its answer to <code>GET /mhp/v1/hub</code>:</p>
-<pre><code>{ "protocol": "mhp/0.1", "formats": ["mlx", "gguf", "onnx", "coreml"] }</code></pre>
-    <p>When a client names a preferred model, it SHOULD name one in a format the hub supports.</p>
-
-    <h2 id="errors">11. Errors</h2>
-    <p>Errors use HTTP status codes with a body <code>{"error": {"code": "...", "message": "..."}}</code>. Codes include <code>not_registered</code>, <code>not_accepted</code>, <code>revoked</code>, <code>unknown_capability</code>, <code>model_not_found</code>, <code>unsupported_format</code>, <code>hash_mismatch</code>, <code>code_file_refused</code>, <code>capability_unsupported</code> and <code>insufficient_memory</code>.</p>
+    <h2 id="errors">9. Errors</h2>
+    <p>Errors use HTTP status codes with a body <code>{"error": {"code": "...", "message": "..."}}</code>. Codes include <code>not_registered</code>, <code>not_accepted</code>, <code>revoked</code>, <code>bad_request</code>, <code>unsupported_source</code>, <code>source_error</code>, <code>model_not_found</code>, the refusals before download in section 7 (<code>unsupported_model</code>, <code>load_failed</code>, <code>code_file_refused</code>, <code>license_required</code>, <code>file_required</code>), <code>hash_mismatch</code>, <code>option_required</code>, <code>option_not_allowed</code>, <code>not_loaded</code>, <code>call_not_allowed</code> and <code>runtime_error</code> (a runtime function failed; the message is the runtime's own). An answer the runtime gives through <code>api</code>, an error included, comes back as the runtime gave it.</p>
   </main>
-  <footer>Model Hub Protocol, version 0.1. Licensed under Apache-2.0. <a href="https://github.com/modelhubprotocol/modelhubprotocol">Source on GitHub</a>.</footer>
+  <footer>Model Hub Protocol, version 0.2. Licensed under Apache-2.0. <a href="https://github.com/modelhubprotocol/modelhubprotocol">Source on GitHub</a>.</footer>
 </body>
 </html>

@@ -77,7 +77,7 @@ func main() {
 		}
 		enc := json.NewEncoder(os.Stdout)
 		for _, m := range ms {
-			_ = enc.Encode(map[string]any{"id": m.ID, "format": m.Format, "capabilities": m.Capabilities})
+			_ = enc.Encode(map[string]any{"id": m.ID, "url": m.URL, "format": m.Format, "capabilities": store.Tags(m.ID)})
 		}
 	case "version":
 		fmt.Println(Version, protocolVersion)
@@ -113,7 +113,8 @@ func serve(store *Store, port, parentPID int, controlSocket string) {
 	var once sync.Once
 	shutdown := func() {
 		once.Do(func() {
-			StopAll()
+			srv.StopAll()
+			srv.dl.Stop()
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			if cs != nil {
@@ -138,7 +139,7 @@ func serve(store *Store, port, parentPID int, controlSocket string) {
 			fatal(fmt.Errorf("--parent-pid %d: %w", parentPID, err))
 		}
 	}
-	fmt.Fprintf(os.Stderr, "mhp %s listening on %s (formats: %v)\n", Version, addr, SupportedFormats())
+	fmt.Fprintf(os.Stderr, "mhp %s listening on %s (runtimes: %v)\n", Version, addr, AvailableRuntimes())
 	if err := hs.Serve(ln); err != nil && err != http.ErrServerClosed {
 		fatal(err)
 	}

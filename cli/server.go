@@ -1,31 +1,19 @@
 package main
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
-	"fmt"
-	"math"
+	"errors"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
-const protocolVersion = "mhp/0.1"
-
-// Capabilities defined by the specification.
-var capabilities = []string{"text.generate", "text.embed", "speech.transcribe", "speech.diarize", "speech.synthesize", "speech.clone", "vision.describe", "vision.ground"}
-
-func knownCapability(c string) bool {
-	for _, k := range capabilities {
-		if k == c {
-			return true
-		}
-	}
-	return false
-}
+const protocolVersion = "mhp/0.2"
 
 // APIError is the protocol's error body.
 type APIError struct {
@@ -33,6 +21,8 @@ type APIError struct {
 	Code    string
 	Message string
 }
+
+func (e *APIError) Error() string { return e.Code + ": " + e.Message }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
@@ -49,10 +39,14 @@ type Server struct {
 	dl     *Downloader
 	url    string
 	events events // for the control interface
+
+	mu     sync.Mutex
+	loaded map[string]Loaded      // by model id
+	using  map[string]*sync.Mutex // one load at a time per model
 }
 
 func NewServer(s *Store, url string) *Server {
-	srv := &Server{store: s, dl: NewDownloader(s), url: url}
+	srv := &Server{store: s, dl: NewDownloader(s), url: url, loaded: map[string]Loaded{}, using: map[string]*sync.Mutex{}}
 	// Every change is an event on the control interface ("changed", with what
 	// changed), so a hub's own UI updates when something changes, never on a timer.
 	s.changed = func(what string) { srv.events.publish("changed", map[string]string{"what": what}) }
@@ -78,8 +72,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /mhp/v1/models/resolve", s.auth(true, s.resolve))
 	mux.HandleFunc("POST /mhp/v1/models/download", s.auth(true, s.download))
 	mux.HandleFunc("GET /mhp/v1/downloads/{id}", s.auth(true, s.downloadStatus))
-	mux.HandleFunc("POST /mhp/v1/models/{id}/test", s.auth(true, s.test))
-	mux.HandleFunc("POST /mhp/v1/models/{id}/run", s.auth(true, s.run))
+	mux.HandleFunc("POST /mhp/v1/models/{id}/load", s.auth(true, s.load))
+	mux.HandleFunc("POST /mhp/v1/models/{id}/unload", s.auth(true, s.unload))
+	mux.HandleFunc("/mhp/v1/models/{id}/api/{path...}", s.auth(true, s.api))
 	return localOnly(mux)
 }
 
@@ -128,10 +123,9 @@ func (s *Server) auth(accepted bool, next func(http.ResponseWriter, *http.Reques
 
 func (s *Server) hub(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{
-		"protocol":     protocolVersion,
-		"hub":          map[string]string{"name": "mhp reference hub", "version": Version},
-		"formats":      SupportedFormats(),
-		"capabilities": capabilities,
+		"protocol": protocolVersion,
+		"hub":      map[string]string{"name": "mhp reference hub", "version": Version},
+		"runtimes": AvailableRuntimes(),
 	})
 }
 
@@ -156,30 +150,51 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request, c *Client) {
 	writeJSON(w, 200, map[string]string{"id": c.ID, "name": c.Name, "status": c.Status})
 }
 
-// modelRef names an exact model: repo and revision and, optionally, the files
-// that make it (within a GGUF repo, the files are what tell one quantization
-// from another).
-type modelRef struct {
-	Source   string   `json:"source"`
-	Repo     string   `json:"repo"`
-	Revision string   `json:"revision"`
-	Files    []string `json:"files"`
+// ModelInfo is a model as clients see it.
+type ModelInfo struct {
+	ID           string            `json:"id"`
+	URL          string            `json:"url"`
+	Parts        []string          `json:"parts,omitempty"`
+	Repo         string            `json:"repo"`
+	Revision     string            `json:"revision"`
+	Files        []string          `json:"files"`
+	Format       string            `json:"format"`
+	Runtime      map[string]string `json:"runtime"`
+	Capabilities []string          `json:"capabilities"`
+	SizeBytes    int64             `json:"size_bytes"`
+	// Loaders are the ways the runtime loads the model (load options).
+	Loaders []string `json:"loaders,omitempty"`
 }
 
-func (s *Server) resolve(w http.ResponseWriter, r *http.Request, c *Client) {
-	var in struct {
-		Capability  string    `json:"capability"`
-		Preferred   *modelRef `json:"preferred"`
-		Constraints struct {
-			Formats []string `json:"formats"`
-		} `json:"constraints"`
+func (s *Server) info(m *Model) ModelInfo {
+	version := ""
+	if rt, ok := runtimes[m.Format]; ok {
+		version = rt.Version()
 	}
+	files := m.Files
+	if files == nil {
+		files = []string{}
+	}
+	return ModelInfo{ID: m.ID, URL: m.URL, Parts: m.Parts, Repo: m.Repo, Revision: m.Revision, Files: files, Format: m.Format,
+		Runtime: map[string]string{"name": m.Runtime, "version": version}, Capabilities: s.store.Tags(m.ID),
+		SizeBytes: sizeOnDisk(s.store.ModelDir(m.ID)), Loaders: m.Loaders}
+}
+
+// resolve answers whether the model a URL names is here; if not, it lists the
+// stored models whose tags match the combination, and records the ask.
+func (s *Server) resolve(w http.ResponseWriter, r *http.Request, c *Client) {
+	var in DownloadRequest
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeErr(w, &APIError{400, "bad_request", err.Error()})
 		return
 	}
-	if !knownCapability(in.Capability) {
-		writeErr(w, &APIError{400, "unknown_capability", in.Capability})
+	u, parts, apiErr := in.parse()
+	if apiErr != nil {
+		writeErr(w, apiErr)
+		return
+	}
+	if m := s.store.FindModel(u, parts); m != nil {
+		writeJSON(w, 200, map[string]any{"status": "available", "model": s.info(m)})
 		return
 	}
 	models, err := s.store.Models()
@@ -187,36 +202,18 @@ func (s *Server) resolve(w http.ResponseWriter, r *http.Request, c *Client) {
 		writeErr(w, &APIError{500, "internal", err.Error()})
 		return
 	}
-	if in.Preferred != nil && in.Preferred.Repo != "" {
-		// The exact model asked for, by its full name, is handed over, whatever
-		// the client says it will use it for.
-		if m := s.store.FindModel(in.Preferred.Repo, in.Preferred.Revision, in.Preferred.Files); m != nil {
-			writeJSON(w, 200, map[string]any{"status": "available", "model": m})
-			return
-		}
-	}
-	supported := SupportedFormats()
-	var cands []*Model
+	sort.Slice(models, func(i, j int) bool { return models[i].ID < models[j].ID })
+	candidates := []ModelInfo{}
 	for _, m := range models {
-		if !contains(m.Capabilities, in.Capability) || !contains(supported, m.Format) {
-			continue
+		if matches(s.store.Tags(m.ID), in.Capabilities) {
+			candidates = append(candidates, s.info(m))
 		}
-		if len(in.Constraints.Formats) > 0 && !contains(in.Constraints.Formats, m.Format) {
-			continue
-		}
-		cands = append(cands, m)
 	}
-	if len(cands) > 0 {
-		writeJSON(w, 200, map[string]any{"status": "candidates", "candidates": cands})
+	if err := s.store.RecordNeed(Need{ClientID: c.ID, URL: u.String(), Parts: partURLs(parts), Capabilities: in.Capabilities}); err != nil {
+		writeErr(w, &APIError{500, "internal", err.Error()})
 		return
 	}
-	// A need nothing on this computer could serve is recorded, for the user.
-	need := Need{ClientID: c.ID, Capability: in.Capability, Formats: in.Constraints.Formats}
-	if in.Preferred != nil && in.Preferred.Repo != "" {
-		need.Preferred = in.Preferred
-	}
-	_ = s.store.RecordNeed(need)
-	writeJSON(w, 200, map[string]any{"status": "missing"})
+	writeJSON(w, 200, map[string]any{"status": "missing", "candidates": candidates})
 }
 
 func (s *Server) download(w http.ResponseWriter, r *http.Request, c *Client) {
@@ -225,296 +222,212 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request, c *Client) {
 		writeErr(w, &APIError{400, "bad_request", err.Error()})
 		return
 	}
-	job, apiErr := s.dl.Start(in, c.ID)
+	d, apiErr := s.dl.Start(in, c.ID)
 	if apiErr != nil {
 		writeErr(w, apiErr)
 		return
 	}
-	// Every request records the client's use case for the model, in the usage
-	// records only: it never changes what the model is said to do.
-	if err := s.store.RecordAsk(job.ModelID, c.ID, in.Capabilities); err != nil {
+	if err := s.store.RecordAsk(d.ModelID, c.ID, in.Capabilities); err != nil {
 		writeErr(w, &APIError{500, "internal", err.Error()})
 		return
 	}
-	writeJSON(w, 202, job)
+	writeJSON(w, 202, d)
 }
 
 func (s *Server) downloadStatus(w http.ResponseWriter, r *http.Request, c *Client) {
-	j, ok := s.dl.Get(r.PathValue("id"))
+	d, ok := s.dl.Get(r.PathValue("id"))
 	if !ok {
 		writeErr(w, &APIError{404, "not_found", "no download with that id"})
 		return
 	}
-	writeJSON(w, 200, j)
+	writeJSON(w, 200, d)
 }
 
-// runModel loads the model's engine, runs one capability for client c, and
-// records the use.
-func (s *Server) runModel(c *Client, id, capability string, input map[string]any) (map[string]any, *APIError) {
-	m, err := s.store.Model(id)
-	if err != nil {
-		return nil, &APIError{404, "model_not_found", id}
+func (s *Server) modelLock(id string) *sync.Mutex {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	l, ok := s.using[id]
+	if !ok {
+		l = &sync.Mutex{}
+		s.using[id] = l
 	}
-	failed := func(e *APIError) (map[string]any, *APIError) {
-		_ = s.store.RecordFailure(id, c.ID, capability, e)
-		return nil, e
-	}
-	if apiErr := cannotRun(m, capability); apiErr != nil {
-		return failed(apiErr)
-	}
-	e, ok := engines[m.Format]
-	if !ok || e.Available() != nil {
-		return failed(&APIError{400, "unsupported_format", m.Format})
-	}
-	t0 := time.Now()
-	out, err := e.Run(m, s.store.ModelDir(id), capability, input)
-	if err != nil {
-		return failed(&APIError{500, "run_failed", err.Error()})
-	}
-	_ = s.store.RecordRun(id, c.ID, capability, time.Since(t0))
-	return out, nil
+	return l
 }
 
-func (s *Server) run(w http.ResponseWriter, r *http.Request, c *Client) {
-	var in struct {
-		Capability string         `json:"capability"`
-		Input      map[string]any `json:"input"`
-		Stream     bool           `json:"stream"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		writeErr(w, &APIError{400, "bad_request", err.Error()})
-		return
-	}
-	if in.Stream {
-		s.runStream(w, c, r.PathValue("id"), in.Capability, in.Input)
-		return
-	}
-	out, apiErr := s.runModel(c, r.PathValue("id"), in.Capability, in.Input)
-	if apiErr != nil {
-		writeErr(w, apiErr)
-		return
-	}
-	writeJSON(w, 200, map[string]any{"output": out})
-}
-
-// runStream answers with server-sent events: one "piece" event per piece of
-// output, then one "done" event with the whole output, or one "error" event.
-// Engines that cannot stream send a single "done" event.
-func (s *Server) runStream(w http.ResponseWriter, c *Client, id, capability string, input map[string]any) {
-	m, err := s.store.Model(id)
-	if err != nil {
-		writeErr(w, &APIError{404, "model_not_found", id})
-		return
-	}
-	if apiErr := cannotRun(m, capability); apiErr != nil {
-		_ = s.store.RecordFailure(id, c.ID, capability, apiErr)
-		writeErr(w, apiErr)
-		return
-	}
-	e, ok := engines[m.Format]
-	if !ok || e.Available() != nil {
-		apiErr := &APIError{400, "unsupported_format", m.Format}
-		_ = s.store.RecordFailure(id, c.ID, capability, apiErr)
-		writeErr(w, apiErr)
-		return
-	}
-	flusher, _ := w.(http.Flusher)
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.WriteHeader(200)
-	send := func(event string, v any) {
-		b, _ := json.Marshal(v)
-		_, _ = w.Write([]byte("event: " + event + "\ndata: " + string(b) + "\n\n"))
-		if flusher != nil {
-			flusher.Flush()
-		}
-	}
-	var out map[string]any
-	t0 := time.Now()
-	if st, ok := e.(Streamer); ok {
-		out, err = st.RunStream(m, s.store.ModelDir(id), capability, input, func(p map[string]any) { send("piece", p) })
-	} else {
-		out, err = e.Run(m, s.store.ModelDir(id), capability, input)
-	}
-	if err != nil {
-		_ = s.store.RecordFailure(id, c.ID, capability, &APIError{500, "run_failed", err.Error()})
-		send("error", map[string]any{"error": map[string]string{"code": "run_failed", "message": err.Error()}})
-		return
-	}
-	_ = s.store.RecordRun(id, c.ID, capability, time.Since(t0))
-	send("done", map[string]any{"output": out})
-}
-
-// Suite is a client's fit test.
-type Suite struct {
-	Name       string  `json:"name"`
-	Capability string  `json:"capability"`
-	Cases      []Case  `json:"cases"`
-	PassRatio  float64 `json:"pass_ratio"`
-}
-
-type Case struct {
-	Input  map[string]any `json:"input"`
-	Expect Expect         `json:"expect"`
-}
-
-type Expect struct {
-	Type      string             `json:"type"` // text_similarity, contains, point_in_box
-	Reference string             `json:"reference"`
-	MinScore  float64            `json:"min_score"`
-	Box       map[string]float64 `json:"box"`
-}
-
-func (s *Server) test(w http.ResponseWriter, r *http.Request, c *Client) {
-	var in struct {
-		Suite Suite `json:"suite"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil || len(in.Suite.Cases) == 0 {
-		writeErr(w, &APIError{400, "bad_request", "a suite with cases is required"})
-		return
-	}
-	// The hub remembers results per client, suite (its whole content) and model,
-	// so the same test is not run twice.
+// load loads a model in its runtime and answers with the address of the
+// runtime's API for it. A model already loaded with the same options is
+// served as it is; with other options it is loaded again.
+func (s *Server) load(w http.ResponseWriter, r *http.Request, c *Client) {
 	id := r.PathValue("id")
-	suiteJSON, _ := json.Marshal(in.Suite)
-	sum := sha256.Sum256(suiteJSON)
-	suiteSHA := hex.EncodeToString(sum[:])
-	_, modelErr := s.store.Model(id)
-	if modelErr == nil {
-		if ft, err := s.store.FitTestResult(id, c.ID, suiteSHA); err == nil && ft != nil {
-			out := map[string]any{}
-			for k, v := range ft.Result {
-				out[k] = v
-			}
-			out["cached"], out["tested_at"] = true, ft.TestedAt
-			writeJSON(w, 200, out)
+	var in struct {
+		Options map[string]any `json:"options"`
+	}
+	if r.ContentLength != 0 {
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil && !errors.Is(err, io.EOF) {
+			writeErr(w, &APIError{400, "bad_request", err.Error()})
 			return
 		}
 	}
-	type result struct {
-		Index  int     `json:"index"`
-		Score  float64 `json:"score"`
-		Passed bool    `json:"passed"`
-		Millis int64   `json:"millis"`
-		Error  string  `json:"error,omitempty"`
+	m, err := s.store.Model(id)
+	if err != nil {
+		writeErr(w, &APIError{404, "model_not_found", "no model " + id + " on this computer"})
+		return
 	}
-	var results []result
-	passed, ranAll := 0, true
-	for i, tc := range in.Suite.Cases {
-		t0 := time.Now()
-		out, apiErr := s.runModel(c, r.PathValue("id"), in.Suite.Capability, tc.Input)
-		res := result{Index: i, Millis: time.Since(t0).Milliseconds()}
-		if apiErr != nil {
-			res.Error = apiErr.Code + ": " + apiErr.Message
-			ranAll = false
+	rt, ok := runtimes[m.Format].(interface {
+		Load(*Model, string, map[string]any) (Loaded, *APIError)
+	})
+	if !ok {
+		writeErr(w, &APIError{500, "internal", "no runtime for " + m.Format})
+		return
+	}
+	lock := s.modelLock(id)
+	lock.Lock()
+	defer lock.Unlock()
+	key, _ := json.Marshal(in.Options)
+	s.mu.Lock()
+	cur := s.loaded[id]
+	s.mu.Unlock()
+	if cur != nil {
+		if lk, ok := cur.(*keyedLoaded); ok && lk.key == string(key) {
+			s.answerLoad(w, m, c)
+			return
+		}
+		s.dropLoaded(id)
+	}
+	l, apiErr := rt.Load(m, s.store.ModelDir(id), in.Options)
+	if apiErr != nil {
+		_ = s.store.RecordFailure(id, c.ID, "load", apiErr)
+		writeErr(w, apiErr)
+		return
+	}
+	s.mu.Lock()
+	s.loaded[id] = &keyedLoaded{Loaded: l, key: string(key)}
+	s.mu.Unlock()
+	s.answerLoad(w, m, c)
+}
+
+func (s *Server) answerLoad(w http.ResponseWriter, m *Model, c *Client) {
+	_ = s.store.RecordLoad(m.ID, c.ID)
+	info := s.info(m)
+	writeJSON(w, 200, map[string]any{"model": info, "runtime": info.Runtime, "api": s.url + "/models/" + m.ID + "/api"})
+}
+
+// keyedLoaded is a loaded model with the options it was loaded with.
+type keyedLoaded struct {
+	Loaded
+	key string
+}
+
+func (s *Server) dropLoaded(id string) {
+	s.mu.Lock()
+	l := s.loaded[id]
+	delete(s.loaded, id)
+	s.mu.Unlock()
+	if l != nil {
+		l.Close()
+	}
+}
+
+func (s *Server) unload(w http.ResponseWriter, r *http.Request, c *Client) {
+	id := r.PathValue("id")
+	s.mu.Lock()
+	_, ok := s.loaded[id]
+	s.mu.Unlock()
+	if !ok {
+		writeErr(w, &APIError{409, "not_loaded", "the model is not loaded"})
+		return
+	}
+	s.dropLoaded(id)
+	writeJSON(w, 200, map[string]string{"unloaded": id})
+}
+
+// api passes a call to the model's runtime, if it is one that runs the model.
+func (s *Server) api(w http.ResponseWriter, r *http.Request, c *Client) {
+	id := r.PathValue("id")
+	s.mu.Lock()
+	l := s.loaded[id]
+	s.mu.Unlock()
+	if l == nil {
+		if _, err := s.store.Model(id); err != nil {
+			writeErr(w, &APIError{404, "model_not_found", "no model " + id + " on this computer"})
+			return
+		}
+		writeErr(w, &APIError{409, "not_loaded", "load the model first: POST /mhp/v1/models/" + id + "/load"})
+		return
+	}
+	call := r.Method + " /" + r.PathValue("path")
+	rec := &statusRecorder{ResponseWriter: w, status: 200}
+	start := time.Now()
+	l.Serve(rec, r, "/"+r.PathValue("path"))
+	if rec.status < 400 {
+		_ = s.store.RecordRun(id, c.ID, call, time.Since(start))
+		return
+	}
+	code := "runtime_error"
+	if rec.code != "" {
+		code = rec.code
+	}
+	_ = s.store.RecordFailure(id, c.ID, call, &APIError{rec.status, code, rec.message})
+}
+
+// statusRecorder keeps the status of an answer, and the hub's own error code
+// and message when the answer is the hub's error.
+type statusRecorder struct {
+	http.ResponseWriter
+	status        int
+	wrote         bool
+	code, message string
+	errBody       []byte
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	if !r.wrote {
+		r.status, r.wrote = code, true
+	}
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *statusRecorder) Write(b []byte) (int, error) {
+	if !r.wrote {
+		r.WriteHeader(200)
+	}
+	if r.status >= 400 && len(r.errBody) < 4096 {
+		r.errBody = append(r.errBody, b...)
+		var e struct {
+			Error struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(r.errBody, &e) == nil {
+			r.code, r.message = e.Error.Code, e.Error.Message
 		} else {
-			res.Score, res.Passed = score(tc.Expect, out)
+			r.message = strings.TrimSpace(string(r.errBody))
 		}
-		if res.Passed {
-			passed++
-		}
-		results = append(results, res)
 	}
-	ratio := float64(passed) / float64(len(in.Suite.Cases))
-	need := in.Suite.PassRatio
-	if need == 0 {
-		need = 1
-	}
-	out := map[string]any{"suite": in.Suite.Name, "passed": ratio >= need, "pass_ratio": ratio, "cases": results}
-	testedAt := time.Now().UTC()
-	// A result is remembered only when every case ran: a case that could not run
-	// says nothing about the model's fit, so the client can test again.
-	if modelErr == nil && ranAll {
-		// Kept as JSON values, so a remembered result reads back as it was sent.
-		var kept map[string]any
-		b, _ := json.Marshal(out)
-		_ = json.Unmarshal(b, &kept)
-		_ = s.store.RecordFitTest(id, c.ID, suiteSHA, &FitTest{Suite: in.Suite.Name, Passed: ratio >= need, PassRatio: ratio, TestedAt: testedAt, Result: kept})
-	}
-	out["cached"], out["tested_at"] = false, testedAt
-	writeJSON(w, 200, out)
+	return r.ResponseWriter.Write(b)
 }
 
-// score applies one expectation to a model's output.
-func score(e Expect, out map[string]any) (float64, bool) {
-	switch e.Type {
-	case "contains":
-		t, _ := out["text"].(string)
-		if strings.Contains(strings.ToLower(t), strings.ToLower(e.Reference)) {
-			return 1, true
-		}
-		return 0, false
-	case "text_similarity":
-		t, _ := out["text"].(string)
-		sc := similarity(normalize(t), normalize(e.Reference))
-		return sc, sc >= e.MinScore
-	case "point_in_box":
-		x, ok1 := out["x"].(float64)
-		y, ok2 := out["y"].(float64)
-		if !ok1 || !ok2 {
-			return 0, false
-		}
-		b := e.Box
-		in := x >= b["x"] && x <= b["x"]+b["width"] && y >= b["y"] && y <= b["y"]+b["height"]
-		if in {
-			return 1, true
-		}
-		return 0, false
+func (r *statusRecorder) Flush() {
+	if f, ok := r.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
 	}
-	return 0, false
 }
 
-func normalize(s string) string {
-	s = strings.ToLower(s)
-	var b strings.Builder
-	for _, r := range s {
-		if r == ' ' || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r > 127 {
-			b.WriteRune(r)
-		}
-	}
-	return strings.Join(strings.Fields(b.String()), " ")
-}
+// Unload unloads a model, when the user deletes it.
+func (s *Server) Unload(id string) { s.dropLoaded(id) }
 
-// similarity is 1 minus the normalized edit distance between two strings.
-func similarity(a, b string) float64 {
-	ra, rb := []rune(a), []rune(b)
-	if len(ra) == 0 && len(rb) == 0 {
-		return 1
+// StopAll unloads every model, when the hub stops.
+func (s *Server) StopAll() {
+	s.mu.Lock()
+	ids := make([]string, 0, len(s.loaded))
+	for id := range s.loaded {
+		ids = append(ids, id)
 	}
-	prev := make([]int, len(rb)+1)
-	for j := range prev {
-		prev[j] = j
+	s.mu.Unlock()
+	for _, id := range ids {
+		s.dropLoaded(id)
 	}
-	for i := 1; i <= len(ra); i++ {
-		cur := make([]int, len(rb)+1)
-		cur[0] = i
-		for j := 1; j <= len(rb); j++ {
-			cost := 1
-			if ra[i-1] == rb[j-1] {
-				cost = 0
-			}
-			cur[j] = min(prev[j]+1, cur[j-1]+1, prev[j-1]+cost)
-		}
-		prev = cur
-	}
-	d := float64(prev[len(rb)])
-	return math.Max(0, 1-d/float64(max(len(ra), len(rb))))
-}
-
-// cannotRun refuses a run with a capability the model cannot do, by what its
-// own files say it can do.
-func cannotRun(m *Model, capability string) *APIError {
-	if !knownCapability(capability) {
-		return &APIError{400, "unknown_capability", capability}
-	}
-	if contains(m.Capabilities, capability) {
-		return nil
-	}
-	what := "nothing the hub can run"
-	if len(m.Capabilities) > 0 {
-		what = strings.Join(m.Capabilities, ", ")
-	}
-	return &APIError{400, "capability_unsupported", fmt.Sprintf("%s can do %s; it cannot run %s", m.Repo, what, capability)}
 }
 
 // subset reports whether every item of a is in b.
@@ -528,10 +441,17 @@ func subset(a, b []string) bool {
 }
 
 func contains(xs []string, x string) bool {
-	for _, v := range xs {
-		if v == x {
+	for _, y := range xs {
+		if y == x {
 			return true
 		}
 	}
 	return false
+}
+
+// sortedStrings is xs sorted.
+func sortedStrings(xs []string) []string {
+	out := append([]string(nil), xs...)
+	sort.Strings(out)
+	return out
 }

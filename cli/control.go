@@ -13,10 +13,10 @@ package main
 //                                                when a new client registers
 //   GET  /control/v1/downloads                   every download kept, oldest first
 //   POST /control/v1/downloads/{id}/cancel|retry
-//   GET  /control/v1/models                      every model, its size on disk and the
-//                                                clients that asked for it or ran it
+//   GET  /control/v1/models                      every model, its tags, its size on disk and
+//                                                the clients that asked for it or used it
 //   DELETE /control/v1/models/{id}               delete a model and its usage records
-//   GET  /control/v1/needs                       needs nothing on this computer could serve
+//   GET  /control/v1/needs                       asks for models this computer does not have
 //   GET  /control/v1/disk                        disk space of the models only each client
 //                                                uses, and of the models no client uses
 
@@ -95,6 +95,7 @@ func (s *Server) ControlHandler() http.Handler {
 	mux.HandleFunc("POST /control/v1/downloads/{id}/{action}", s.controlDownloadAction)
 	mux.HandleFunc("GET /control/v1/models", s.controlModels)
 	mux.HandleFunc("DELETE /control/v1/models/{id}", s.controlDeleteModel)
+	mux.HandleFunc("POST /control/v1/models/{id}/check", s.controlCheckModel)
 	mux.HandleFunc("GET /control/v1/needs", s.controlNeeds)
 	mux.HandleFunc("GET /control/v1/disk", s.controlDisk)
 	return mux
@@ -194,8 +195,10 @@ func (s *Server) controlNeeds(w http.ResponseWriter, r *http.Request) {
 // ModelView is a model as the control interface shows it.
 type ModelView struct {
 	*Model
-	SizeBytes int64     `json:"size_bytes"`
-	UsedBy    []UseView `json:"used_by"` // empty when no client asked for or ran it
+	// Capabilities are the model's tags: the identifiers the apps reported.
+	Capabilities []string  `json:"capabilities"`
+	SizeBytes    int64     `json:"size_bytes"`
+	UsedBy       []UseView `json:"used_by"` // empty when no client asked for or ran it
 }
 
 // UseView is one client's use of a model.
@@ -233,7 +236,7 @@ func (s *Server) controlModels(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, &APIError{500, "internal", err.Error()})
 			return
 		}
-		v := ModelView{Model: m, SizeBytes: sizeOnDisk(s.store.ModelDir(m.ID)), UsedBy: []UseView{}}
+		v := ModelView{Model: m, Capabilities: s.store.Tags(m.ID), SizeBytes: sizeOnDisk(s.store.ModelDir(m.ID)), UsedBy: []UseView{}}
 		for id, use := range uses {
 			uv := UseView{ClientID: id, Use: use}
 			if c, _ := s.store.Client(id); c != nil {
@@ -249,17 +252,19 @@ func (s *Server) controlModels(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) controlDeleteModel(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	// A model still downloading is not stored yet: its download is what the
+	// user can stop.
+	if s.dl.Running(id) {
+		writeErr(w, &APIError{409, "download_running", "the model's download is in progress; cancel the download to stop it"})
+		return
+	}
 	if _, err := s.store.Model(id); err != nil {
 		writeErr(w, &APIError{404, "model_not_found", id})
 		return
 	}
-	if s.dl.Running(id) {
-		writeErr(w, &APIError{409, "download_running", "cancel the model's download first"})
-		return
-	}
 	// The user can delete any model, one apps use included; its usage
 	// records go with it, and an app that needs it again asks for it again.
-	Unload(id)
+	s.Unload(id)
 	if err := os.RemoveAll(s.store.ModelDir(id)); err != nil {
 		writeErr(w, &APIError{500, "internal", err.Error()})
 		return
@@ -385,4 +390,16 @@ func listenControl(path string) (net.Listener, error) {
 		return nil, err
 	}
 	return ln, nil
+}
+
+// controlCheckModel runs the runtime's check again on a stored model's own
+// files, downloading nothing, and records the ways it loads the model now.
+// A check that fails changes nothing.
+func (s *Server) controlCheckModel(w http.ResponseWriter, r *http.Request) {
+	m, apiErr := s.Recheck(r.Context(), r.PathValue("id"))
+	if apiErr != nil {
+		writeErr(w, apiErr)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"model_id": m.ID, "loaders": m.Loaders})
 }

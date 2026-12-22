@@ -5,7 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
+	"sort"
 	"time"
 )
 
@@ -13,49 +13,40 @@ import (
 // computer in usage.json and shown only through the control interface, never to
 // clients.
 type Use struct {
-	// Capabilities the client asked the model for, in its download requests.
-	Capabilities []string `json:"capabilities"`
-	// Capabilities the client ran the model with.
-	UsedCapabilities []string   `json:"used_capabilities"`
-	FirstAsked       *time.Time `json:"first_asked,omitempty"`
-	LastAsked        *time.Time `json:"last_asked,omitempty"`
-	FirstUsed        *time.Time `json:"first_used,omitempty"`
-	LastUsed         *time.Time `json:"last_used,omitempty"`
-	// Runs by capability: how many succeeded and the time they took.
+	// Capabilities are the identifiers the client reported for the model,
+	// from the combinations in its download requests: the model's tags.
+	Capabilities []string   `json:"capabilities"`
+	FirstAsked   *time.Time `json:"first_asked,omitempty"`
+	LastAsked    *time.Time `json:"last_asked,omitempty"`
+	FirstUsed    *time.Time `json:"first_used,omitempty"`
+	LastUsed     *time.Time `json:"last_used,omitempty"`
+	// Loads is how many times the client loaded the model.
+	Loads int `json:"loads"`
+	// Runs are the client's calls to the model's runtime that succeeded, by
+	// call: how many and the time they took.
 	Runs map[string]*RunStats `json:"runs"`
-	// Failed runs: how many, and the last ones' errors.
+	// Failures are its loads and calls that failed: how many, and the last errors.
 	Failures *Failures `json:"failures,omitempty"`
-	// Fit tests the client ran on the model, by the SHA-256 of the suite.
-	FitTests map[string]*FitTest `json:"fit_tests,omitempty"`
 }
 
-// FitTest is a fit test's result as the hub remembers it, so the same test is
-// not run twice.
-type FitTest struct {
-	Suite     string         `json:"suite"`
-	Passed    bool           `json:"passed"`
-	PassRatio float64        `json:"pass_ratio"`
-	TestedAt  time.Time      `json:"tested_at"`
-	Result    map[string]any `json:"result"` // the response as first given
-}
-
-// Failures counts a client's failed runs of a model and keeps the last errors.
+// Failures counts a client's failed loads and calls of a model and keeps the
+// last errors.
 type Failures struct {
 	Count  int        `json:"count"`
 	Errors []RunError `json:"errors"` // the last maxRunErrors, oldest first
 }
 
-// RunError is one failed run.
+// RunError is one failed load or call.
 type RunError struct {
-	Capability string    `json:"capability"`
-	Code       string    `json:"code"`
-	Message    string    `json:"message"`
-	At         time.Time `json:"at"`
+	Call    string    `json:"call"`
+	Code    string    `json:"code"`
+	Message string    `json:"message"`
+	At      time.Time `json:"at"`
 }
 
 const maxRunErrors = 20
 
-// RunStats counts a client's successful runs of a model with one capability.
+// RunStats counts a client's successful calls of one kind.
 type RunStats struct {
 	Count       int   `json:"count"`
 	TotalMillis int64 `json:"total_millis"`
@@ -103,18 +94,27 @@ func (s *Store) updateUse(modelID, clientID string, f func(*Use, time.Time)) err
 	}
 	use := u[modelID][clientID]
 	if use == nil {
-		use = &Use{Capabilities: []string{}, UsedCapabilities: []string{}, Runs: map[string]*RunStats{}}
+		use = &Use{Capabilities: []string{}, Runs: map[string]*RunStats{}}
 		u[modelID][clientID] = use
 	}
 	f(use, time.Now().UTC())
 	return s.saveUsage(u)
 }
 
-// RecordAsk records that a client asked for a model (a download request), with
-// the capabilities it asked for.
-func (s *Store) RecordAsk(modelID, clientID string, caps []string) error {
+// identifiers are the identifiers in a combination, in order, once each.
+func identifiers(combination [][]string) []string {
+	var out []string
+	for _, and := range combination {
+		out = union(out, and)
+	}
+	return out
+}
+
+// RecordAsk records a client's download request for a model and tags the model
+// with every identifier in its combination.
+func (s *Store) RecordAsk(modelID, clientID string, combination [][]string) error {
 	return s.updateUse(modelID, clientID, func(use *Use, now time.Time) {
-		use.Capabilities = union(use.Capabilities, caps)
+		use.Capabilities = union(use.Capabilities, identifiers(combination))
 		if use.FirstAsked == nil {
 			use.FirstAsked = &now
 		}
@@ -122,18 +122,28 @@ func (s *Store) RecordAsk(modelID, clientID string, caps []string) error {
 	})
 }
 
-// RecordRun records that a client ran a model with a capability, and how long
-// the run took.
-func (s *Store) RecordRun(modelID, clientID, capability string, took time.Duration) error {
+// RecordLoad records that a client loaded a model.
+func (s *Store) RecordLoad(modelID, clientID string) error {
 	return s.updateUse(modelID, clientID, func(use *Use, now time.Time) {
-		use.UsedCapabilities = union(use.UsedCapabilities, []string{capability})
+		use.Loads++
+		if use.FirstUsed == nil {
+			use.FirstUsed = &now
+		}
+		use.LastUsed = &now
+	})
+}
+
+// RecordRun records a client's call to a model's runtime that succeeded, and
+// how long it took.
+func (s *Store) RecordRun(modelID, clientID, call string, took time.Duration) error {
+	return s.updateUse(modelID, clientID, func(use *Use, now time.Time) {
 		if use.Runs == nil {
 			use.Runs = map[string]*RunStats{}
 		}
-		st := use.Runs[capability]
+		st := use.Runs[call]
 		if st == nil {
 			st = &RunStats{}
-			use.Runs[capability] = st
+			use.Runs[call] = st
 		}
 		st.Count++
 		st.TotalMillis += took.Milliseconds()
@@ -158,41 +168,46 @@ func (s *Store) Usage(modelID string) (map[string]*Use, error) {
 	return u[modelID], nil
 }
 
-// RecordFailure records that a client's run of a model failed, and why.
-func (s *Store) RecordFailure(modelID, clientID, capability string, e *APIError) error {
+// Tags are a model's tags: the identifiers every client reported for it.
+func (s *Store) Tags(modelID string) []string {
+	uses, err := s.Usage(modelID)
+	if err != nil {
+		return []string{}
+	}
+	ids := make([]string, 0, len(uses))
+	for id := range uses {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	tags := []string{}
+	for _, id := range ids {
+		tags = union(tags, uses[id].Capabilities)
+	}
+	return tags
+}
+
+// matches reports whether tags hold every identifier of at least one inner
+// array of a combination: the outer array is OR, each inner array AND.
+func matches(tags []string, combination [][]string) bool {
+	for _, and := range combination {
+		if len(and) > 0 && subset(and, tags) {
+			return true
+		}
+	}
+	return false
+}
+
+// RecordFailure records that a client's load or call of a model failed, and why.
+func (s *Store) RecordFailure(modelID, clientID, call string, e *APIError) error {
 	return s.updateUse(modelID, clientID, func(use *Use, now time.Time) {
 		if use.Failures == nil {
 			use.Failures = &Failures{Errors: []RunError{}}
 		}
 		use.Failures.Count++
-		use.Failures.Errors = append(use.Failures.Errors, RunError{Capability: capability, Code: e.Code, Message: e.Message, At: now})
+		use.Failures.Errors = append(use.Failures.Errors, RunError{Call: call, Code: e.Code, Message: e.Message, At: now})
 		if n := len(use.Failures.Errors); n > maxRunErrors {
 			use.Failures.Errors = use.Failures.Errors[n-maxRunErrors:]
 		}
-	})
-}
-
-// FitTestResult is the remembered result of a client's suite on a model, or nil.
-func (s *Store) FitTestResult(modelID, clientID, suiteSHA string) (*FitTest, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	u, err := s.loadUsage()
-	if err != nil {
-		return nil, err
-	}
-	if use := u[modelID][clientID]; use != nil && use.FitTests != nil {
-		return use.FitTests[suiteSHA], nil
-	}
-	return nil, nil
-}
-
-// RecordFitTest remembers a client's suite result on a model.
-func (s *Store) RecordFitTest(modelID, clientID, suiteSHA string, ft *FitTest) error {
-	return s.updateUse(modelID, clientID, func(use *Use, now time.Time) {
-		if use.FitTests == nil {
-			use.FitTests = map[string]*FitTest{}
-		}
-		use.FitTests[suiteSHA] = ft
 	})
 }
 
@@ -211,24 +226,22 @@ func (s *Store) DeleteUsage(modelID string) error {
 	return s.saveUsage(u)
 }
 
-// Need is a need nothing on this computer could serve: a client's resolve that
-// answered missing. Kept in needs.json, shown only through the control interface.
+// Need is an ask for a model this computer does not have: the client, the
+// model's URL and the capability combination it asked with. Kept in
+// needs.json, shown only through the control interface.
 type Need struct {
-	ClientID   string    `json:"client_id"`
-	Capability string    `json:"capability"`
-	Preferred  *modelRef `json:"preferred,omitempty"`
-	Formats    []string  `json:"formats,omitempty"`
-	Count      int       `json:"count"`
-	FirstAt    time.Time `json:"first_at"`
-	LastAt     time.Time `json:"last_at"`
+	ClientID     string     `json:"client_id"`
+	URL          string     `json:"url"`
+	Parts        []string   `json:"parts,omitempty"`
+	Capabilities [][]string `json:"capabilities"`
+	Count        int        `json:"count"`
+	FirstAt      time.Time  `json:"first_at"`
+	LastAt       time.Time  `json:"last_at"`
 }
 
 func (n *Need) key() string {
-	k := n.ClientID + "\x00" + n.Capability + "\x00" + strings.Join(n.Formats, ",")
-	if n.Preferred != nil {
-		k += "\x00" + n.Preferred.Repo + "\x00" + n.Preferred.Revision + "\x00" + strings.Join(n.Preferred.Files, ",")
-	}
-	return k
+	b, _ := json.Marshal([]any{n.ClientID, n.URL, n.Parts, n.Capabilities})
+	return string(b)
 }
 
 func (s *Store) needsPath() string { return filepath.Join(s.home, "needs.json") }
@@ -245,8 +258,8 @@ func (s *Store) loadNeeds() ([]*Need, error) {
 	return out, json.Unmarshal(b, &out)
 }
 
-// RecordNeed records a need no model on this computer could serve, counting
-// repeats of the same need by the same client.
+// RecordNeed records an ask for a model this computer does not have, counting
+// repeats of the same ask by the same client.
 func (s *Store) RecordNeed(n Need) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -277,10 +290,14 @@ func (s *Store) saveNeedsLocked(needs []*Need) error {
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.needsPath())
+	if err := os.Rename(tmp, s.needsPath()); err != nil {
+		return err
+	}
+	s.notify("needs")
+	return nil
 }
 
-// Needs lists the needs nothing on this computer could serve, oldest first.
+// Needs lists the asks for models this computer does not have, oldest first.
 func (s *Store) Needs() ([]*Need, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

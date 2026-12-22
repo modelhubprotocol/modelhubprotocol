@@ -25,11 +25,11 @@
     <h2>How it works</h2>
     <ol>
       <li><strong>An app registers with the hub</strong>, and the user accepts it.</li>
-      <li><strong>The app asks for a model</strong> by name, or by the capability it needs.</li>
+      <li><strong>The app asks for a model</strong> by its URL, with the capabilities it uses it for.</li>
       <li><strong>If the hub has that model</strong>, it is ready to use.</li>
-      <li><strong>If the hub has a similar model</strong>, the app can test it against its own needs. If it passes, the app uses it.</li>
-      <li><strong>Otherwise the hub downloads the model</strong> the app asked for. An app may also skip the tests and ask for the download directly.</li>
-      <li><strong>The hub loads and runs the model</strong> and gives the app an interface to it, so the app does not ship code to load models.</li>
+      <li><strong>If not, the hub lists the models other apps tagged with those capabilities.</strong> The app tests them and decides. If none fits, the app asks for its own model to be downloaded.</li>
+      <li><strong>Before downloading, the hub confirms the model will load</strong> in one of its runtimes, and refuses it with the reason if not.</li>
+      <li><strong>The hub loads the model</strong> and gives the app its runtime's own API. The app's calls go to the model unchanged, so the app does not ship code to load models.</li>
     </ol>
 
     <h2>What is in this project</h2>
@@ -39,6 +39,6 @@
     </ul>
     <p>Licensed under Apache-2.0.</p>
   </main>
-  <footer>Model Hub Protocol, version 0.1. Licensed under Apache-2.0. <a href="https://github.com/modelhubprotocol/modelhubprotocol">Source on GitHub</a>.</footer>
+  <footer>Model Hub Protocol, version 0.2. Licensed under Apache-2.0. <a href="https://github.com/modelhubprotocol/modelhubprotocol">Source on GitHub</a>.</footer>
 </body>
 </html>
