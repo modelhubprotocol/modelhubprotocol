@@ -397,6 +397,8 @@ func (s *fluidSource) serveFile(w http.ResponseWriter, r *http.Request, name, re
 		w.Header().Set("X-Linked-Etag", `"`+f.SHA256+`"`)
 	}
 	w.Header().Set("ETag", `"`+f.BlobID+`"`)
+	// argmax-oss-swift's Hub client takes a file only with its commit.
+	w.Header().Set("X-Repo-Commit", repo.Commit)
 	if r.Method == "HEAD" {
 		return
 	}

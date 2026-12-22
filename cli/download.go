@@ -474,7 +474,23 @@ func (d *Downloader) plan(ctx context.Context, u *ModelURL, parts []*ModelURL) (
 		m.Format, m.Runtime = "mlx", "mlx-swift-lm"
 		return m, scope, nil
 	case hasCoreML:
-		return nil, nil, refusal("unsupported_model", "a Core ML model FluidAudio does not know; none of the hub's runtimes runs it")
+		// A Core ML model FluidAudio does not know is argmax-oss-swift's
+		// when one of its kits loads it: its check says.
+		if err := argmax.Available(); err != nil {
+			return nil, nil, refusal("unsupported_model", "a Core ML model FluidAudio does not know, and argmax-oss-swift cannot run here: "+err.Error())
+		}
+		m.Format, m.Runtime, m.KitModel = "coreml", argmax.Name(), u.Repo
+		if u.Path != "" {
+			m.KitModel += "/" + u.Path
+		}
+		for _, p := range parts {
+			part, apiErr := argmax.Part(u, p)
+			if apiErr != nil {
+				return nil, nil, apiErr
+			}
+			m.KitParts = append(m.KitParts, part)
+		}
+		return m, nil, nil
 	case len(ggufs) == 1:
 		return d.planGGUF(ctx, m, repo, &ggufs[0], parts)
 	case len(ggufs) > 1:
@@ -488,7 +504,7 @@ func (d *Downloader) plan(ctx context.Context, u *ModelURL, parts []*ModelURL) (
 	case len(onnxs) > 1:
 		return nil, nil, refusal("file_required", "this repository holds several ONNX models; name one in the URL: "+names(onnxs))
 	}
-	return nil, nil, refusal("unsupported_model", "no GGUF, ONNX, MLX (config.json with safetensors) or FluidAudio model at this URL")
+	return nil, nil, refusal("unsupported_model", "no GGUF, ONNX, MLX (config.json with safetensors) or Core ML model at this URL")
 }
 
 // repo reads a repository the hub fetches from, refusing one behind a license.
@@ -593,7 +609,7 @@ const standInSmall = 64 << 20
 // model's own files name (ONNX external data). What it fetches it keeps in
 // kept, for the download.
 func (d *Downloader) check(ctx context.Context, m *Model, fetch []HFFile, kept *keptBytes) ([]HFFile, *APIError) {
-	rt, ok := runtimes[m.Format]
+	rt, ok := runtimeFor(m)
 	if !ok || rt.Available() != nil {
 		why := "not installed"
 		if ok {
@@ -616,13 +632,19 @@ func (d *Downloader) check(ctx context.Context, m *Model, fetch []HFFile, kept *
 	if m.Format == "coreml" {
 		src := newFluidSource(ctx, d.hf, true)
 		src.kept = kept
-		loaders, err := rt.(*coremlRuntime).prepare(ctx, m.FluidRepo, m.FluidParts, fluidHome(dir), src)
+		var loaders []string
+		var err error
+		if m.Runtime == argmax.Name() {
+			loaders, err = argmax.prepare(ctx, m, fluidHome(dir), src)
+		} else {
+			loaders, err = rt.(*coremlRuntime).prepare(ctx, m.FluidRepo, m.FluidParts, fluidHome(dir), src)
+		}
 		if err != nil {
 			var ae *APIError
 			if errors.As(err, &ae) {
 				return nil, ae
 			}
-			return nil, refusal("load_failed", "FluidAudio did not load the stand-in: "+err.Error())
+			return nil, refusal("load_failed", m.Runtime+" did not load the stand-in: "+err.Error())
 		}
 		m.Loaders = loaders
 		return nil, nil
@@ -862,7 +884,13 @@ func (d *Downloader) run(ctx context.Context, j *Job) {
 		src.kept = kept
 		src.started = func(size int64) { d.progress(j, 0, size) }
 		src.moved = func(n int64) { d.progress(j, n, 0) }
-		loaders, err := runtimes["coreml"].(*coremlRuntime).prepare(ctx, m.FluidRepo, m.FluidParts, fluidHome(tmp), src)
+		var loaders []string
+		var err error
+		if m.Runtime == argmax.Name() {
+			loaders, err = argmax.prepare(ctx, &m, fluidHome(tmp), src)
+		} else {
+			loaders, err = runtimes["coreml"].(*coremlRuntime).prepare(ctx, m.FluidRepo, m.FluidParts, fluidHome(tmp), src)
+		}
 		if err != nil {
 			d.finish(j, "failed", err)
 			return
@@ -1011,7 +1039,7 @@ func union(a, b []string) []string {
 
 // Recheck runs the runtime's own check on a stored model's files, in its
 // folder, and stores the ways the runtime loads it. Nothing is downloaded:
-// FluidAudio runs offline on the model's own home.
+// FluidAudio and argmax-oss-swift run offline on the model's own home.
 func (s *Server) Recheck(ctx context.Context, id string) (*Model, *APIError) {
 	if s.dl.Running(id) {
 		return nil, &APIError{409, "download_running", "the model's download is in progress"}
@@ -1029,7 +1057,7 @@ func (s *Server) Recheck(ctx context.Context, id string) (*Model, *APIError) {
 		return nil, &APIError{404, "model_not_found", id}
 	}
 	dir := s.store.ModelDir(id)
-	rt, ok := runtimes[m.Format]
+	rt, ok := runtimeFor(m)
 	if !ok || rt.Available() != nil {
 		why := "not installed"
 		if ok {
@@ -1039,6 +1067,14 @@ func (s *Server) Recheck(ctx context.Context, id string) (*Model, *APIError) {
 	}
 	var loaders []string
 	switch r := rt.(type) {
+	case *argmaxRuntime:
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
+		defer cancel()
+		var refused *APIError
+		loaders, refused, err = kitCheck(ctx, []string{"CFFIXED_USER_HOME=" + fluidHome(dir), "MHP_OFFLINE=1"}, m)
+		if refused != nil {
+			err = refused
+		}
 	case *coremlRuntime:
 		ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 		defer cancel()

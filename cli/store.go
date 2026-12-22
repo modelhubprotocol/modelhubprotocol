@@ -68,8 +68,13 @@ type Model struct {
 	// names for the model's parts.
 	FluidRepo  string   `json:"fluid_repo,omitempty"`
 	FluidParts []string `json:"fluid_parts,omitempty"`
+	// KitModel is argmax-oss-swift's name for a Core ML model, its repository
+	// and the folder its URL names, and KitParts its names for the parts.
+	KitModel string   `json:"kit_model,omitempty"`
+	KitParts []string `json:"kit_parts,omitempty"`
 	// Loaders are the ways the runtime loaded the model in the check before
-	// download: mlx-swift-lm's libraries, FluidAudio's managers.
+	// download: mlx-swift-lm's libraries, FluidAudio's managers,
+	// argmax-oss-swift's kits.
 	Loaders []string  `json:"loaders,omitempty"`
 	AddedAt time.Time `json:"added_at"`
 }

@@ -66,9 +66,17 @@ type RuntimeInfo struct {
 func AvailableRuntimes() []RuntimeInfo {
 	seen := map[string]bool{}
 	var out []RuntimeInfo
+	var list []Runtime
 	for _, f := range []string{"gguf", "mlx", "coreml", "onnx"} {
-		r, ok := runtimes[f]
-		if !ok || seen[r.Name()] || r.Available() != nil {
+		if r, ok := runtimes[f]; ok {
+			list = append(list, r)
+		}
+		if f == "coreml" {
+			list = append(list, argmax)
+		}
+	}
+	for _, r := range list {
+		if seen[r.Name()] || r.Available() != nil {
 			continue
 		}
 		seen[r.Name()] = true
@@ -125,6 +133,10 @@ func helperVersion(path string) string {
 // {"function": "...", "arguments": {...}}, and answers with zero or more
 // {"piece": {...}} lines and one {"result": ...} or {"error": "..."} line.
 // It writes {"ready": true} once the model is loaded, or {"error": "..."}.
+// A {"stop": true} line stops the call being answered, as its library
+// allows: the call still ends with its {"result": ...} or {"error": "..."}
+// line. The hub sends it when the app stops waiting for the call (it closes
+// its request).
 
 type helperProc struct {
 	mu   sync.Mutex
@@ -198,8 +210,10 @@ func startHelper(ctx context.Context, env []string, path string, args ...string)
 	}
 }
 
-// Call sends one request; piece gets each piece line as it comes.
-func (p *helperProc) Call(function string, args json.RawMessage, piece func([]byte)) (json.RawMessage, error) {
+// Call sends one request; piece gets each piece line as it comes. When ctx
+// ends before the call does, the helper is told to stop it, and Call reads
+// on to the call's last line, so the next call starts clean.
+func (p *helperProc) Call(ctx context.Context, function string, args json.RawMessage, piece func([]byte)) (json.RawMessage, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.dead {
@@ -216,6 +230,18 @@ func (p *helperProc) Call(function string, args json.RawMessage, piece func([]by
 		p.dead = true
 		return nil, errNotLoaded
 	}
+	// The stop line, if any, is written before Call returns, so it reaches
+	// the helper before the next call does.
+	answered, watched := make(chan struct{}), make(chan struct{})
+	defer func() { close(answered); <-watched }()
+	go func() {
+		defer close(watched)
+		select {
+		case <-ctx.Done():
+			_, _ = p.in.Write([]byte(`{"stop":true}` + "\n"))
+		case <-answered:
+		}
+	}()
 	for {
 		line, err := p.out.ReadBytes('\n')
 		if err != nil {
@@ -280,7 +306,7 @@ func serveHelper(p *helperProc, w http.ResponseWriter, r *http.Request, path str
 	}
 	flusher, _ := w.(http.Flusher)
 	streamed := false
-	res, err := p.Call(function, args, func(piece []byte) {
+	res, err := p.Call(r.Context(), function, args, func(piece []byte) {
 		if !streamed {
 			w.Header().Set("Content-Type", "application/x-ndjson")
 			w.WriteHeader(200)

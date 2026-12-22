@@ -778,7 +778,7 @@ func TestEveryMLXVLMFunctionWithAPicture(t *testing.T) {
 		if dir == "" {
 			t.Skip("Qwen2-VL 2B is not stored: set MHP_TEST_MLX_LOCAL_COPY to a folder holding a copy of its files")
 		}
-		src := &localCopy{dir: dir, repo: "mlx-community/Qwen2-VL-2B-Instruct-4bit"}
+		src := &localCopy{repos: map[string]string{"mlx-community/Qwen2-VL-2B-Instruct-4bit": dir}}
 		ts := httptest.NewServer(src)
 		t.Cleanup(ts.Close)
 		h = setupHubIn(t, nil, models)
@@ -851,21 +851,28 @@ func squarePNG(t *testing.T) string {
 }
 
 // localCopy is a source in front of Hugging Face: it passes the API (the
-// listings and checksums) through, and serves a file of the repository from
-// a copy of its files when the copy holds it, else from Hugging Face.
+// listings and checksums) through, and serves a file of a repository from a
+// copy of its files when the copy holds it, else from Hugging Face. repos
+// names each repository's copy, by the repository. With copyOnly set, a
+// file of a repository the copy does not hold is not fetched: it is
+// answered 404, and named in remote.
 type localCopy struct {
-	dir, repo string
-	mu        sync.Mutex
-	local     int64
-	listings  int64
-	remote    []string
+	repos    map[string]string
+	copyOnly bool
+	mu       sync.Mutex
+	local    int64
+	listings int64
+	remote   []string
 }
 
 func (c *localCopy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	prefix := "/" + c.repo + "/resolve/"
-	if rest, ok := strings.CutPrefix(r.URL.Path, prefix); ok {
+	for repo, dir := range c.repos {
+		rest, ok := strings.CutPrefix(r.URL.Path, "/"+repo+"/resolve/")
+		if !ok {
+			continue
+		}
 		if _, p, ok := strings.Cut(rest, "/"); ok && safeFileName(p) {
-			if f, err := os.Open(filepath.Join(c.dir, filepath.FromSlash(p))); err == nil {
+			if f, err := os.Open(filepath.Join(dir, filepath.FromSlash(p))); err == nil {
 				defer f.Close()
 				fi, _ := f.Stat()
 				cw := &countingWriter{ResponseWriter: w}
@@ -876,8 +883,12 @@ func (c *localCopy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			c.mu.Lock()
-			c.remote = append(c.remote, p)
+			c.remote = append(c.remote, repo+"/"+p)
 			c.mu.Unlock()
+			if c.copyOnly {
+				http.NotFound(w, r)
+				return
+			}
 		}
 	}
 	up, _ := url.Parse("https://huggingface.co")

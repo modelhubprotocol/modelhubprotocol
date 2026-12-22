@@ -168,7 +168,7 @@ type ModelInfo struct {
 
 func (s *Server) info(m *Model) ModelInfo {
 	version := ""
-	if rt, ok := runtimes[m.Format]; ok {
+	if rt, ok := runtimeFor(m); ok {
 		version = rt.Version()
 	}
 	files := m.Files
@@ -273,7 +273,8 @@ func (s *Server) load(w http.ResponseWriter, r *http.Request, c *Client) {
 		writeErr(w, &APIError{404, "model_not_found", "no model " + id + " on this computer"})
 		return
 	}
-	rt, ok := runtimes[m.Format].(interface {
+	mrt, _ := runtimeFor(m)
+	rt, ok := mrt.(interface {
 		Load(*Model, string, map[string]any) (Loaded, *APIError)
 	})
 	if !ok {

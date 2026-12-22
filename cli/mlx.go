@@ -147,9 +147,16 @@ func (r *mlxRuntime) Load(m *Model, dir string, options map[string]any) (Loaded,
 type helperLoaded struct {
 	p         *helperProc
 	functions []string
+	// refused are the runtime's functions that open the microphone or the
+	// speakers, with the reason.
+	refused map[string]string
 }
 
 func (h *helperLoaded) Serve(w http.ResponseWriter, r *http.Request, path string) {
+	if why, ok := h.refused[strings.Trim(path, "/")]; ok {
+		writeErr(w, &APIError{403, "call_not_allowed", why})
+		return
+	}
 	serveHelper(h.p, w, r, path, func(f string) bool {
 		for _, x := range h.functions {
 			if x == f {
