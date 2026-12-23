@@ -107,6 +107,48 @@ func TestRegistrationRequiresATagline(t *testing.T) {
 	}
 }
 
+func TestARejectedClientThatRegistersAgainIsPending(t *testing.T) {
+	h := setupHub(t, newFakeHF())
+	reg := map[string]string{"id": "com.example.notes", "name": "Notes", "tagline": "Notes, transcribed."}
+	_, first := h.do("POST", "/mhp/v1/clients", "", reg)
+	tok := first["token"].(string)
+	if err := h.store.SetStatus("com.example.notes", "rejected"); err != nil {
+		t.Fatal(err)
+	}
+	if _, me := h.do("GET", "/mhp/v1/clients/me", tok, nil); me["status"] != "rejected" {
+		t.Fatalf("after the user rejects it: %v", me)
+	}
+	reg["tagline"] = "Your notes, transcribed."
+	code, again := h.do("POST", "/mhp/v1/clients", "", reg)
+	if code != 202 || again["status"] != "pending" || again["token"] != tok {
+		t.Fatalf("asking again: %d %v", code, again)
+	}
+	c, _ := h.store.Client("com.example.notes")
+	if c.Status != "pending" || c.Tagline != "Your notes, transcribed." {
+		t.Fatalf("the new ask as stored: %+v", c)
+	}
+	for _, status := range []string{"accepted", "revoked"} {
+		if err := h.store.SetStatus("com.example.notes", status); err != nil {
+			t.Fatal(err)
+		}
+		if _, out := h.do("POST", "/mhp/v1/clients", "", reg); out["status"] != status {
+			t.Fatalf("registering again when %s: %v", status, out)
+		}
+	}
+}
+
+func TestAReasonFromBeforeTheTaglineIsReadAsTheTagline(t *testing.T) {
+	h := setupHub(t, newFakeHF())
+	old := `{"com.example.notes":{"id":"com.example.notes","name":"Notes","reason":"Transcribes notes.","status":"accepted","token":"t1","created_at":"2026-12-16T10:11:12Z"}}`
+	if err := os.WriteFile(filepath.Join(Home(), "clients.json"), []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := h.store.Client("com.example.notes")
+	if err != nil || c == nil || c.Tagline != "Transcribes notes." {
+		t.Fatalf("%+v %v", c, err)
+	}
+}
+
 // ---- 1. A model by URL plus a capability combination, an array, never text ----
 
 func TestModelURLForms(t *testing.T) {

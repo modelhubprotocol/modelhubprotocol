@@ -57,7 +57,7 @@
   "name": "Example Notes",
   "tagline": "Your voice notes, transcribed."
 }</code></pre>
-    <p><code>id</code>, <code>name</code> and <code>tagline</code>, the app's tagline, are required; a registration without them is refused with <code>bad_request</code>. Response: <code>202</code> with <code>{"status": "pending", "token": "..."}</code>. The client polls <code>GET /mhp/v1/clients/me</code> with <code>Authorization: Bearer &lt;token&gt;</code> until the status is <code>accepted</code> or <code>rejected</code>. Every other request carries the token. A hub MUST NOT serve a client the user has not accepted, and MUST let the user revoke a client at any time.</p>
+    <p><code>id</code>, <code>name</code> and <code>tagline</code>, the app's tagline, are required; a registration without them is refused with <code>bad_request</code>. Response: <code>202</code> with <code>{"status": "pending", "token": "..."}</code>. The client polls <code>GET /mhp/v1/clients/me</code> with <code>Authorization: Bearer &lt;token&gt;</code> until the status is <code>accepted</code> or <code>rejected</code>. A rejection is for that ask only: a rejected client may register again, as often as it likes, and each registration is a new ask, <code>pending</code> again. Every other request carries the token. A hub MUST NOT serve a client the user has not accepted, and MUST let the user revoke a client at any time.</p>
 
     <h2 id="models">5. Models and capabilities</h2>
     <h3>A model is its URL</h3>

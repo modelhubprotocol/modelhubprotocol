@@ -40,6 +40,24 @@ type Client struct {
 	AcceptedAt *time.Time `json:"accepted_at,omitempty"`
 }
 
+// UnmarshalJSON reads a record from before mhp/0.2's tagline: its reason is
+// read as the tagline.
+func (c *Client) UnmarshalJSON(b []byte) error {
+	type plain Client
+	var r struct {
+		plain
+		Reason string `json:"reason"`
+	}
+	if err := json.Unmarshal(b, &r); err != nil {
+		return err
+	}
+	*c = Client(r.plain)
+	if c.Tagline == "" {
+		c.Tagline = r.Reason
+	}
+	return nil
+}
+
 // Model is a model in the hub's store.
 type Model struct {
 	ID string `json:"id"`
@@ -147,7 +165,9 @@ func (s *Store) saveClients(m map[string]*Client) error {
 }
 
 // Register adds a client as pending, or returns the existing record; created
-// reports whether the client is new.
+// reports whether the registration is a new ask. A rejection is for one ask
+// only: a rejected client that registers again asks again, and is pending,
+// with the name and tagline it gives.
 func (s *Store) Register(id, name, tagline string) (c *Client, created bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -156,7 +176,11 @@ func (s *Store) Register(id, name, tagline string) (c *Client, created bool, err
 		return nil, false, err
 	}
 	if c, ok := m[id]; ok {
-		return c, false, nil
+		if c.Status != "rejected" {
+			return c, false, nil
+		}
+		c.Name, c.Tagline, c.Status, c.CreatedAt = name, tagline, "pending", time.Now().UTC()
+		return c, true, s.saveClients(m)
 	}
 	c = &Client{ID: id, Name: name, Tagline: tagline, Status: "pending", Token: newToken(), CreatedAt: time.Now().UTC()}
 	m[id] = c
