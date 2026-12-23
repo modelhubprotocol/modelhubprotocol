@@ -37,7 +37,7 @@ import (
 type ClientView struct {
 	ID        string    `json:"id"`
 	Name      string    `json:"name"`
-	Reason    string    `json:"reason,omitempty"`
+	Tagline   string    `json:"tagline"`
 	Status    string    `json:"status"`
 	CreatedAt time.Time `json:"created_at"`
 	// AcceptedAt is when the user last accepted the client, if ever.
@@ -45,7 +45,7 @@ type ClientView struct {
 }
 
 func viewClient(c *Client) ClientView {
-	return ClientView{ID: c.ID, Name: c.Name, Reason: c.Reason, Status: c.Status, CreatedAt: c.CreatedAt, AcceptedAt: c.AcceptedAt}
+	return ClientView{ID: c.ID, Name: c.Name, Tagline: c.Tagline, Status: c.Status, CreatedAt: c.CreatedAt, AcceptedAt: c.AcceptedAt}
 }
 
 // events fans server-sent events out to every open /control/v1/events stream.

@@ -97,11 +97,11 @@ func TestControlIsNotOnTheLoopbackPort(t *testing.T) {
 
 func TestControlAcceptReject(t *testing.T) {
 	h, c := setupControl(t, newFakeHF())
-	_, reg := h.do("POST", "/mhp/v1/clients", "", map[string]string{"id": "com.example.notes", "name": "Notes", "reason": "Transcribes notes."})
+	_, reg := h.do("POST", "/mhp/v1/clients", "", map[string]string{"id": "com.example.notes", "name": "Notes", "tagline": "Notes, transcribed."})
 	tok := reg["token"].(string)
 	_, list := c.do("GET", "/control/v1/clients", nil)
 	got := list["clients"].([]any)[0].(map[string]any)
-	if got["id"] != "com.example.notes" || got["status"] != "pending" || got["reason"] != "Transcribes notes." {
+	if got["id"] != "com.example.notes" || got["status"] != "pending" || got["tagline"] != "Notes, transcribed." {
 		t.Fatalf("client as listed: %v", got)
 	}
 	if _, ok := got["token"]; ok {
@@ -176,7 +176,7 @@ func TestControlEventOnEveryChange(t *testing.T) {
 	useTestRuntime(t)
 	h, c := setupControl(t, tinyHF())
 	events := openEvents(t, c)
-	h.do("POST", "/mhp/v1/clients", "", map[string]string{"id": "com.example.notes", "name": "Notes"})
+	h.do("POST", "/mhp/v1/clients", "", map[string]string{"id": "com.example.notes", "name": "Notes", "tagline": "Notes, transcribed."})
 	expectChanged(t, events, "clients")
 	c.do("POST", "/control/v1/clients/com.example.notes/accept", nil)
 	expectChanged(t, events, "clients")

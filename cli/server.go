@@ -130,12 +130,12 @@ func (s *Server) hub(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) register(w http.ResponseWriter, r *http.Request) {
-	var in struct{ ID, Name, Reason string }
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.ID == "" || in.Name == "" {
-		writeErr(w, &APIError{400, "bad_request", "id and name are required"})
+	var in struct{ ID, Name, Tagline string }
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.ID == "" || in.Name == "" || in.Tagline == "" {
+		writeErr(w, &APIError{400, "bad_request", "id, name and tagline are required"})
 		return
 	}
-	c, created, err := s.store.Register(in.ID, in.Name, in.Reason)
+	c, created, err := s.store.Register(in.ID, in.Name, in.Tagline)
 	if err != nil {
 		writeErr(w, &APIError{500, "internal", err.Error()})
 		return

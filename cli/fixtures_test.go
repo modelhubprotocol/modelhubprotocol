@@ -454,7 +454,7 @@ func errMessage(m map[string]any) string {
 // app registers a client and accepts it, as the user would, and gives its token.
 func (h hubT) app(id string) string {
 	h.t.Helper()
-	code, out := h.do("POST", "/mhp/v1/clients", "", map[string]any{"id": id, "name": "App " + id})
+	code, out := h.do("POST", "/mhp/v1/clients", "", map[string]any{"id": id, "name": "App " + id, "tagline": "App " + id + "."})
 	if code != 202 {
 		h.t.Fatalf("register %s: %d %v", id, code, out)
 	}

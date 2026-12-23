@@ -32,7 +32,7 @@ func Home() string {
 type Client struct {
 	ID        string    `json:"id"`
 	Name      string    `json:"name"`
-	Reason    string    `json:"reason,omitempty"`
+	Tagline   string    `json:"tagline"`
 	Status    string    `json:"status"` // pending, accepted, rejected, revoked
 	Token     string    `json:"token"`
 	CreatedAt time.Time `json:"created_at"`
@@ -148,7 +148,7 @@ func (s *Store) saveClients(m map[string]*Client) error {
 
 // Register adds a client as pending, or returns the existing record; created
 // reports whether the client is new.
-func (s *Store) Register(id, name, reason string) (c *Client, created bool, err error) {
+func (s *Store) Register(id, name, tagline string) (c *Client, created bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	m, err := s.loadClients()
@@ -158,7 +158,7 @@ func (s *Store) Register(id, name, reason string) (c *Client, created bool, err 
 	if c, ok := m[id]; ok {
 		return c, false, nil
 	}
-	c = &Client{ID: id, Name: name, Reason: reason, Status: "pending", Token: newToken(), CreatedAt: time.Now().UTC()}
+	c = &Client{ID: id, Name: name, Tagline: tagline, Status: "pending", Token: newToken(), CreatedAt: time.Now().UTC()}
 	m[id] = c
 	return c, true, s.saveClients(m)
 }

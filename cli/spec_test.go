@@ -89,6 +89,24 @@ func tinyHF() *fakeHF {
 		add("org/tiny", "README.md", []byte("tiny"))
 }
 
+// ---- Registration: id, name and tagline are required ----
+
+func TestRegistrationRequiresATagline(t *testing.T) {
+	h := setupHub(t, newFakeHF())
+	for _, body := range []map[string]string{
+		{"id": "com.example.notes", "name": "Notes"},
+		{"id": "com.example.notes", "name": "Notes", "tagline": ""},
+	} {
+		if code, out := h.do("POST", "/mhp/v1/clients", "", body); code != 400 || errCode(out) != "bad_request" {
+			t.Fatalf("%v: %d %v, want 400 bad_request", body, code, out)
+		}
+	}
+	code, out := h.do("POST", "/mhp/v1/clients", "", map[string]string{"id": "com.example.notes", "name": "Notes", "tagline": "Notes, transcribed."})
+	if code != 202 || out["status"] != "pending" {
+		t.Fatalf("with a tagline: %d %v", code, out)
+	}
+}
+
 // ---- 1. A model by URL plus a capability combination, an array, never text ----
 
 func TestModelURLForms(t *testing.T) {
