@@ -248,6 +248,28 @@ func TestTheHubKeepsNoCapabilityList(t *testing.T) {
 	}
 }
 
+func TestAModelWithNoTagsAnswersAnEmptyCapabilitiesArray(t *testing.T) {
+	useTestRuntime(t)
+	h := setupHub(t, tinyHF())
+	a, b := h.app("a"), h.app("b")
+	_, d := h.download(a, ask(tiny, and("chat")))
+	if d["status"] != "done" {
+		t.Fatalf("download: %v", d)
+	}
+	id := d["model_id"].(string)
+	// Only a client that gave no identifiers has used the model.
+	if err := h.store.saveUsage(usageMap{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.RecordLoad(id, "b"); err != nil {
+		t.Fatal(err)
+	}
+	code, raw := h.raw("POST", "/mhp/v1/models/resolve", b, []byte(mustJSON(ask(tiny, and("x")))))
+	if code != 200 || !strings.Contains(string(raw), `"capabilities":[]`) {
+		t.Errorf("resolve: %d %s, want capabilities []", code, raw)
+	}
+}
+
 // ---- 3. Candidates: has it or not, and stored models whose tags match ----
 
 func TestResolveAnswersAvailableOrMissingWithCandidates(t *testing.T) {

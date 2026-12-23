@@ -1028,7 +1028,9 @@ func (d *Downloader) fetch(ctx context.Context, j *Job, m *Model, f HFFile, kept
 
 // union is a followed by the items of b not already in a.
 func union(a, b []string) []string {
-	out := append([]string(nil), a...)
+	// Never nil: tags and capabilities are arrays in every answer, empty when
+	// there are none (spec section 5).
+	out := append([]string{}, a...)
 	for _, x := range b {
 		if !contains(out, x) {
 			out = append(out, x)
