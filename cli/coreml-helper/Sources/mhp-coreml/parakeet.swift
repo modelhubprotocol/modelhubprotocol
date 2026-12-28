@@ -74,18 +74,36 @@ func boostingThresholds(_ j: JSON?) throws -> VocabularyBoostingSession.Threshol
 }
 
 func tokenTiming(_ j: JSON) throws -> TokenTiming {
-    try JSONDecoder().decode(TokenTiming.self, from: JSONSerialization.data(withJSONObject: j))
+    try snakeDecoder.decode(TokenTiming.self, from: JSONSerialization.data(withJSONObject: j))
 }
 
 let ctcVariants: [String: CtcModelVariant] = ["ctc110m": .ctc110m, "ctc06b": .ctc06b]
 
-/// The CTC models vocabulary boosting runs on. A manager that offers
-/// vocabulary boosting loads them with itself, so the check fetches them
-/// with the manager's own models.
-func loadCtcModels(_ config: JSON) async throws -> CtcModels {
-    try await CtcModels.downloadAndLoad(
+/// The CTC model vocabulary boosting runs on, when the app asked for the
+/// model with it as a part (its repository's URL in parts: ctcPartVariants,
+/// which sets ctc_variant), or nil: a model asked without it loads, and its
+/// check fetches, only its own files, and its vocabulary boosting functions
+/// are refused (`partFunctions`).
+func loadCtcModels(_ config: JSON) async throws -> CtcModels? {
+    guard config.has("ctc_variant") else { return nil }
+    return try await CtcModels.downloadAndLoad(
         variant: try config.choice("ctc_variant", ctcVariants, .ctc110m), progressHandler: progress)
 }
+
+/// The functions each manager has only with a part, and the parts any one of
+/// which gives them: vocabulary boosting runs on a CTC model, asked for as a
+/// part. The hub refuses these functions on a model asked without the part.
+let partFunctions: [String: [String: [String]]] = {
+    let ctc = ctcPartVariants(.parakeetV2).flatMap(\.parts).sorted()
+    let boosting = ["configure_vocabulary_boosting": ctc]
+    return [
+        "AsrManager": [
+            "make_vocabulary_boosting_session": ctc, "vocabulary_has_ctc_rescoring_candidates": ctc,
+            "vocabulary_rescore": ctc,
+        ],
+        "SlidingWindowAsrManager": boosting, "UnifiedAsrManager": boosting, "StreamingUnifiedAsrManager": boosting,
+    ]
+}()
 
 let asrVersions: [Repo: AsrModelVersion] = [
     .parakeetV2: .v2, .parakeetV3: .v3, .parakeetRedux: .redux, .parakeetUltra: .ultra, .phonon2: .phonon2,
@@ -152,26 +170,29 @@ func loadAsrManager(_ repo: Repo, _ config: JSON) async throws -> [String: Fn] {
         await asr.reset()
         return NSNull()
     }
-    f["make_vocabulary_boosting_session"] = { a in
-        _ = try a.only("vocabulary", "config", "thresholds")
-        let session = try await VocabularyBoostingSession(
-            vocabulary: try vocabulary(try a.object("vocabulary")), ctcModels: ctc,
-            config: try rescorerConfig(try a.optObject("config")), thresholds: try boostingThresholds(try a.optObject("thresholds")))
-        return ["session": await handles.add(session)]
-    }
-    f["vocabulary_has_ctc_rescoring_candidates"] = { a in
-        _ = try a.only("session", "text", "token_timings")
-        let s = try await handle(a, "session", as: VocabularyBoostingSession.self)
-        return s.hasCTCRescoringCandidates(
-            text: try a.string("text"), tokenTimings: try a.objects("token_timings").map(tokenTiming))
-    }
-    f["vocabulary_rescore"] = { a in
-        _ = try a.only("session", "text", "token_timings", "audio_samples")
-        let s = try await handle(a, "session", as: VocabularyBoostingSession.self)
-        let r = await s.rescore(
-            text: try a.string("text"), tokenTimings: try a.objects("token_timings").map(tokenTiming),
-            audioSamples: try a.samples("audio_samples"))
-        return r as Any
+    if let ctc {
+        f["make_vocabulary_boosting_session"] = { a in
+            _ = try a.only("vocabulary", "config", "thresholds")
+            let session = try await VocabularyBoostingSession(
+                vocabulary: try vocabulary(try a.object("vocabulary")), ctcModels: ctc,
+                config: try rescorerConfig(try a.optObject("config")),
+                thresholds: try boostingThresholds(try a.optObject("thresholds")))
+            return ["session": await handles.add(session)]
+        }
+        f["vocabulary_has_ctc_rescoring_candidates"] = { a in
+            _ = try a.only("session", "text", "token_timings")
+            let s = try await handle(a, "session", as: VocabularyBoostingSession.self)
+            return s.hasCTCRescoringCandidates(
+                text: try a.string("text"), tokenTimings: try a.objects("token_timings").map(tokenTiming))
+        }
+        f["vocabulary_rescore"] = { a in
+            _ = try a.only("session", "text", "token_timings", "audio_samples")
+            let s = try await handle(a, "session", as: VocabularyBoostingSession.self)
+            let r = await s.rescore(
+                text: try a.string("text"), tokenTimings: try a.objects("token_timings").map(tokenTiming),
+                audioSamples: try a.samples("audio_samples"))
+            return r as Any
+        }
     }
     f["release"] = releaseFn()
     return f

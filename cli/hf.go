@@ -43,6 +43,11 @@ func NewHF() *HF {
 	if e := os.Getenv("MHP_HF_ENDPOINT"); e != "" {
 		base = strings.TrimRight(e, "/")
 	}
+	return newHFAt(base)
+}
+
+// newHFAt is a client of a source at base that serves Hugging Face's API.
+func newHFAt(base string) *HF {
 	h := &HF{base: base, conns: map[net.Conn]bool{}}
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	dial := (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext

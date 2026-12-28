@@ -97,8 +97,10 @@ func loadSlidingWindow(_ repo: Repo, _ config: JSON) async throws -> [String: Fn
         for await u in await m.transcriptionUpdates { await updates.add(u) }
     }
     var f: [String: Fn] = [:]
-    f["configure_vocabulary_boosting"] = configureBoostingFn(ctc) { v, c, r, t in
-        try await m.configureVocabularyBoosting(vocabulary: v, ctcModels: c, config: r, thresholds: t)
+    if let ctc {
+        f["configure_vocabulary_boosting"] = configureBoostingFn(ctc) { v, c, r, t in
+            try await m.configureVocabularyBoosting(vocabulary: v, ctcModels: c, config: r, thresholds: t)
+        }
     }
     // The source is a label FluidAudio keeps; the audio is what the app sends.
     f["start_streaming"] = { a in
@@ -319,8 +321,10 @@ func loadUnified(_ repo: Repo, _ config: JSON) async throws -> [String: Fn] {
     let ctc = try await loadCtcModels(config)
     if try config.bool("partial_transcript", false) { await m.setPartialTranscriptCallback { piece("partial_transcript", $0) } }
     var f: [String: Fn] = [:]
-    f["configure_vocabulary_boosting"] = configureBoostingFn(ctc) { v, c, r, t in
-        try await m.configureVocabularyBoosting(vocabulary: v, ctcModels: c, config: r, thresholds: t)
+    if let ctc {
+        f["configure_vocabulary_boosting"] = configureBoostingFn(ctc) { v, c, r, t in
+            try await m.configureVocabularyBoosting(vocabulary: v, ctcModels: c, config: r, thresholds: t)
+        }
     }
     f["transcribe"] = { a in try await m.transcribe(try a.only("samples").samples("samples")) }
     f["transcribe_detailed"] = { a in try await m.transcribeDetailed(try a.only("samples").samples("samples")) }
@@ -368,8 +372,10 @@ func loadStreamingUnified(_ repo: Repo, _ config: JSON) async throws -> [String:
     if try config.bool("partial_transcript", false) { await m.setPartialTranscriptCallback { piece("partial_transcript", $0) } }
     if try config.bool("encoder_output", false) { await m.setEncoderOutputCallback(encoderOutputCallback) }
     var f: [String: Fn] = [:]
-    f["configure_vocabulary_boosting"] = configureBoostingFn(ctc) { v, c, r, t in
-        try await m.configureVocabularyBoosting(vocabulary: v, ctcModels: c, config: r, thresholds: t)
+    if let ctc {
+        f["configure_vocabulary_boosting"] = configureBoostingFn(ctc) { v, c, r, t in
+            try await m.configureVocabularyBoosting(vocabulary: v, ctcModels: c, config: r, thresholds: t)
+        }
     }
     f["append_audio"] = { a in
         _ = try a.only("samples", "sample_rate")

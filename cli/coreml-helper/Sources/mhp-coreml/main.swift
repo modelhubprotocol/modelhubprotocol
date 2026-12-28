@@ -4,7 +4,8 @@
 //   mhp-coreml repos                          every FluidAudio repository, with its revision,
 //                                             the managers that load it, their functions, and
 //                                             the variants named by a path under it, with
-//                                             the managers that load each
+//                                             the managers that load each, and the functions
+//                                             a manager has only with a part (part_functions)
 //   mhp-coreml check <model> [<part>...]      loads the model (a repository, or a variant's
 //                                             path under it, and the parts that set a variant
 //                                             apart: variants.swift) with each manager that
@@ -394,6 +395,7 @@ case (2, "repos"):
             "functions": Dictionary(uniqueKeysWithValues: bs.map { ($0.manager, $0.functions) }),
             "variants": variants,
             "part_variants": byParts.keys.sorted().map { ["parts": byParts[$0]!.parts, "managers": byParts[$0]!.managers] },
+            "part_functions": Dictionary(uniqueKeysWithValues: bs.compactMap { b in partFunctions[b.manager].map { (b.manager, $0) } }),
         ]
     }
     emit(o)

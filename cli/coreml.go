@@ -53,6 +53,10 @@ type fluidRepo struct {
 		Parts    []string `json:"parts"`
 		Managers []string `json:"managers"`
 	} `json:"part_variants"`
+	// PartFunctions are the functions a manager has only with a part, by
+	// manager, with the parts any one of which gives them (vocabulary
+	// boosting runs on a CTC model, asked for as a part).
+	PartFunctions map[string]map[string][]string `json:"part_functions"`
 }
 
 func init() { registerRuntime(&coremlRuntime{}) }
@@ -203,7 +207,27 @@ func (c *coremlRuntime) Load(m *Model, dir string, options map[string]any) (Load
 		p.Close()
 		return nil, &APIError{422, "runtime_error", "FluidAudio has no repository for " + m.FluidRepo}
 	}
-	return &helperLoaded{p: p, functions: r.Functions[mgr]}, nil
+	return &helperLoaded{p: p, functions: r.Functions[mgr], refused: partRefusals(r.PartFunctions[mgr], m.FluidParts)}, nil
+}
+
+// partRefusals are the functions that need a part the model was not asked
+// with, with the reason: the hub loads only what the app asks for and what
+// the model needs to run, so such a part is fetched only when named.
+func partRefusals(needs map[string][]string, parts []string) map[string]string {
+	refused := map[string]string{}
+	for function, alternatives := range needs {
+		have := false
+		var urls []string
+		for _, a := range alternatives {
+			have = have || contains(parts, a)
+			urls = append(urls, "https://huggingface.co/"+a)
+		}
+		if !have {
+			refused[function] = function + " runs on a model this model was not asked with: ask for the model with one of " +
+				strings.Join(urls, ", ") + " in parts next to its url"
+		}
+	}
+	return refused
 }
 
 // ---- the source FluidAudio downloads from ----

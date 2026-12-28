@@ -1041,7 +1041,9 @@ func union(a, b []string) []string {
 
 // Recheck runs the runtime's own check on a stored model's files, in its
 // folder, and stores the ways the runtime loads it. Nothing is downloaded:
-// FluidAudio and argmax-oss-swift run offline on the model's own home.
+// argmax-oss-swift runs offline on the model's own home, and FluidAudio's
+// check takes the stored files as its source and keeps only the files it
+// loads now (recheckFluid).
 func (s *Server) Recheck(ctx context.Context, id string) (*Model, *APIError) {
 	if s.dl.Running(id) {
 		return nil, &APIError{409, "download_running", "the model's download is in progress"}
@@ -1080,7 +1082,7 @@ func (s *Server) Recheck(ctx context.Context, id string) (*Model, *APIError) {
 	case *coremlRuntime:
 		ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 		defer cancel()
-		loaders, err = helperCheck(ctx, []string{"CFFIXED_USER_HOME=" + fluidHome(dir), "MHP_OFFLINE=1"}, coremlHelper(), append([]string{m.FluidRepo}, m.FluidParts...)...)
+		return s.recheckFluid(ctx, m, dir)
 	case fileRuntime:
 		loaders, err = r.Check(ctx, dir, m)
 	default:
